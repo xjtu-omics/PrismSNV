@@ -138,16 +138,16 @@ Step 2 requires a YAML file to specify sample inputs and processing settings. Th
 ```yaml
 settings:
   output_dir: ./snv2barcode_out   # Output directory for barcode-by-SNV matrices
-  percentage: 0.05                 # Variant frequency threshold for VCF filtering (e.g. 0.05)
+  percentage: 20                   # Keep variants with frequency below 20% (in %, 0 to disable)
   threads: 8                       # Number of worker threads
   data_type: sc                    # 'sc' for single-cell or 'spatial' for spatial transcriptomics
   count_unit: reads                # 'reads' or 'umis' (default: reads)
 
 samples:
   sample1:
-    bam: sample1.bam               # Input BAM file
-    vcf: ./snv_call_out/sample1.vcf# Filtered VCF from bam2vcf
-    cb: sample1_barcodes.txt       # Single-column cell barcode whitelist
+    bam: sample1.bam                # Input BAM file
+    vcf: ./snv_call_out/sample1.vcf # Filtered VCF from bam2vcf
+    cb: sample1_barcodes.txt        # Single-column cell barcode whitelist
   sample2:
     bam: sample2.bam
     vcf: ./snv_call_out/sample2.vcf
