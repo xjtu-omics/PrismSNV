@@ -770,11 +770,7 @@ def train_snv_perturbation_model(
         if encoder_is_frozen:
             for encoder_module in encoder_modules:
                 encoder_module.eval()
-        total_loss = 0.0
-        total_rank_loss = 0.0
-        total_decoder_l2_sp = 0.0
-        total_rank_valid = 0.0
-        monitor_totals = torch.zeros(5, device=device, dtype=torch.float64)
+        epoch_totals = torch.zeros(9, device=device, dtype=torch.float64)
         n_train_samples = 0
         for expression_batch, snv_batch, batch_indices in dataloader:
             expression_batch = expression_batch.to(device).float()
@@ -857,40 +853,46 @@ def train_snv_perturbation_model(
             loss_sum = loss.detach() * expression_batch.size(0)
             if use_distributed:
                 dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
-            total_loss += float(loss_sum.item())
 
             rank_loss_sum = rank_loss_scaled.detach() * expression_batch.size(0)
             if use_distributed:
                 dist.all_reduce(rank_loss_sum, op=dist.ReduceOp.SUM)
                 dist.all_reduce(rank_valid_count, op=dist.ReduceOp.SUM)
-            total_rank_loss += float(rank_loss_sum.item())
-            total_rank_valid += float(rank_valid_count.item())
 
             decoder_l2_sp_sum = decoder_l2_sp_scaled.detach() * expression_batch.size(0)
             if use_distributed:
                 dist.all_reduce(decoder_l2_sp_sum, op=dist.ReduceOp.SUM)
-            total_decoder_l2_sp += float(decoder_l2_sp_sum.item())
 
             metrics_sum = monitor_metrics.detach() * expression_batch.size(0)
             if use_distributed:
                 dist.all_reduce(metrics_sum, op=dist.ReduceOp.SUM)
-            monitor_totals.add_(metrics_sum)
+            epoch_totals.add_(torch.cat((
+                loss_sum.reshape(1),
+                rank_loss_sum.reshape(1),
+                rank_valid_count.detach().reshape(1),
+                decoder_l2_sp_sum.reshape(1),
+                metrics_sum,
+            )))
 
             n_train_samples += expression_batch.size(0) * (
                 world_size if use_distributed else 1
             )
 
-        average_loss = total_loss / max(1, n_train_samples)
-        average_rank_loss = total_rank_loss / max(1, n_train_samples)
-        average_decoder_l2_sp = total_decoder_l2_sp / max(1, n_train_samples)
-        average_rank_valid_ratio = total_rank_valid / max(1, n_train_samples)
         (
+            total_loss,
+            total_rank_loss,
+            total_rank_valid,
+            total_decoder_l2_sp,
             total_delta_norm,
             total_z_norm,
             total_delta_ratio,
             total_delta_ratio_penalty,
             total_delta_ratio_over_cap,
-        ) = monitor_totals.tolist()
+        ) = epoch_totals.cpu().tolist()
+        average_loss = total_loss / max(1, n_train_samples)
+        average_rank_loss = total_rank_loss / max(1, n_train_samples)
+        average_decoder_l2_sp = total_decoder_l2_sp / max(1, n_train_samples)
+        average_rank_valid_ratio = total_rank_valid / max(1, n_train_samples)
         average_delta_norm = total_delta_norm / max(1, n_train_samples)
         average_z_norm = total_z_norm / max(1, n_train_samples)
         average_delta_ratio = total_delta_ratio / max(1, n_train_samples)
