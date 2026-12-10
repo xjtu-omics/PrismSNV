@@ -129,7 +129,6 @@ DEFAULT_DECODER_L2_SP_LAMBDA = 1e-4
 DEFAULT_DELTA_RATIO_CAP = 0.8
 DEFAULT_DELTA_RATIO_LAMBDA = 100.0
 DEFAULT_PAIR_L2_LAMBDA = 4.5
-CONDITIONING_MODE = "zero_intercept_film_v1"
 
 
 def _save_snv_name_array(path: str, snv_names: Iterable[str], label: str) -> None:
@@ -1025,11 +1024,6 @@ def main_run(
     batch_categories = None
     if checkpoint is not None:
         saved_metadata = checkpoint["metadata"]
-        if saved_metadata.get("conditioning") != CONDITIONING_MODE:
-            raise ValueError(
-                f"Checkpoint conditioning mismatch: expected {CONDITIONING_MODE!r}, "
-                f"got {saved_metadata.get('conditioning')!r}."
-            )
         if saved_metadata["batch_key"] != rna_batch_key:
             raise ValueError(
                 f"Checkpoint batch_key mismatch: saved={saved_metadata['batch_key']!r}, "
@@ -1103,8 +1097,6 @@ def main_run(
     if checkpoint is not None:
         validate_checkpoint_metadata(checkpoint["metadata"], checkpoint_metadata)
         log("[INFO] Checkpoint gene/SNV identities, feature order, batch mapping and model configuration verified.")
-    checkpoint_metadata["conditioning"] = CONDITIONING_MODE
-    checkpoint_metadata["pair_l2_lambda"] = float(pair_l2_lambda)
 
     # Build DataLoader
     if isinstance(X_tensor, torch.Tensor) and isinstance(G_tensor, torch.Tensor):
