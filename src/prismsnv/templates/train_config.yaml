@@ -89,6 +89,8 @@ snv_eff:
   delta_ratio_cap: 0.8
   # Weight of the squared soft penalty above delta_ratio_cap; set to 0 to disable.
   delta_ratio_lambda: 100.0
+  # Per-cell L2 penalty weight on individual (cell, SNV) latent shifts; set to 0 to disable.
+  pair_l2_lambda: 4.5
   # Pretrained backbone checkpoint and gene list are loaded from result_folder.
   # Freeze RNA backbone parameters during SNV training.
   freeze_backbone: true

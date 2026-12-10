@@ -1125,8 +1125,7 @@ def mean_attention_per_snv(
             z_gather = latent_representation[cell_index_slice]
             e_gather = snv_embedding_matrix[snv_index_slice]
 
-            cond_inp = torch.cat([z_gather, e_gather], dim=1)
-            e_cond = model.cond_mlp(cond_inp)
+            e_cond = model.condition_embedding(z_gather, e_gather)
 
             attn_inp = torch.cat([z_gather, e_cond], dim=1)
             # Forward logits.
@@ -1291,8 +1290,8 @@ def score_by_celltype(
             adata_rna_ct, adata_snv_ct, batch_key=batch_key, batch_categories=batch_categories
         )
 
-        # Step 1: rank SNVs with the configured screening function and broadcast.
-        screening_top_k = adata_snv_ct.n_vars if top_k_attention == -1 else top_k_attention
+        # Step 1: rank all full-matrix SNVs to preserve embedding alignment,
+        # filter to cell-type bilateral valid SNVs first, then apply top-K cutoff.
         top_snv_df = None
         if rank == 0:
             top_snv_df = rank_snvs_fn(
@@ -1300,14 +1299,15 @@ def score_by_celltype(
                 X_tensor,
                 G_tensor,
                 adata_snv_ct,
-                top_k=screening_top_k,
+                top_k=adata_snv_ct.n_vars,
                 batch_size=attn_batch,
                 pair_chunk=pair_chunk,
                 device=device,
             )
-            top_snv_df = top_snv_df[top_snv_df["SNV"].isin(valid_snv_names)].reset_index(
-                drop=True
-            )
+            top_snv_df = top_snv_df[top_snv_df["SNV"].isin(valid_snv_names)]
+            if top_k_attention != -1:
+                top_snv_df = top_snv_df.head(top_k_attention)
+            top_snv_df = top_snv_df.reset_index(drop=True)
             # Keep screening order, drop duplicates.
             top_snv_names = list(dict.fromkeys(top_snv_df["SNV"].tolist()))
             local_empty = 1 if len(top_snv_names) == 0 else 0

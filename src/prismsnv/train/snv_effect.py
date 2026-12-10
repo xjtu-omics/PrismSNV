@@ -128,6 +128,8 @@ DEFAULT_DECODER_LR = 1e-4
 DEFAULT_DECODER_L2_SP_LAMBDA = 1e-4
 DEFAULT_DELTA_RATIO_CAP = 0.8
 DEFAULT_DELTA_RATIO_LAMBDA = 100.0
+DEFAULT_PAIR_L2_LAMBDA = 4.5
+CONDITIONING_MODE = "zero_intercept_film_v1"
 
 
 def _save_snv_name_array(path: str, snv_names: Iterable[str], label: str) -> None:
@@ -231,8 +233,7 @@ def mean_latent_contribution_per_snv(
 
             z_gather = latent_mean[cell_index_slice]
             e_gather = snv_embedding_matrix[snv_index_slice]
-            cond_inp = torch.cat([z_gather, e_gather], dim=1)
-            e_cond = model.cond_mlp(cond_inp)
+            e_cond = model.condition_embedding(z_gather, e_gather)
 
             attn_inp = torch.cat([z_gather, e_cond], dim=1)
             logits[pair_start:pair_end] = model.attn_mlp(attn_inp).squeeze(-1)
@@ -340,10 +341,9 @@ class SNVPerturbationModel(nn.Module):
             nn.Dropout(0.05),
             nn.Linear(128, 1),
         )
-        # Conditional embedding module: maps the concatenated latent state [z, e_j]
-        # into a context-aware SNV embedding e_{j|z} that reflects the current cell.
+        # Cell context modulates each SNV embedding coordinate without a zero-embedding intercept.
         self.cond_mlp = nn.Sequential(
-            nn.Linear(self.latent_dim + self.snv_emb_dim, self.snv_emb_dim),
+            nn.Linear(self.latent_dim, self.snv_emb_dim),
             nn.SiLU(),  # SiLU yields smoother gradients
             nn.Dropout(0.05),
             nn.Linear(self.snv_emb_dim, self.snv_emb_dim),
@@ -365,6 +365,11 @@ class SNVPerturbationModel(nn.Module):
             torch.zeros(n_genes)
         )  # theta = softplus(raw_theta)
 
+    def condition_embedding(
+        self, latent: torch.Tensor, embedding: torch.Tensor
+    ) -> torch.Tensor:
+        return embedding * (1.0 + torch.tanh(self.cond_mlp(latent)))
+
     def encode(self, input_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         hidden_representation = self.encoder(input_tensor)
         mean = self.encoder_mu(hidden_representation)
@@ -382,6 +387,7 @@ class SNVPerturbationModel(nn.Module):
         G: torch.Tensor,
         batch_indices: torch.Tensor,
         return_delta: bool = False,
+        return_pair_energy: bool = False,
     ):
         """
         Sparse training decoder:
@@ -405,6 +411,8 @@ class SNVPerturbationModel(nn.Module):
             theta = F.softplus(self.raw_theta) + 1e-5
             if return_delta:
                 delta_latent = torch.zeros_like(z)
+                if return_pair_energy:
+                    return mu, theta, delta_latent, z.new_zeros(())
                 return mu, theta, delta_latent
             return mu, theta
 
@@ -417,8 +425,7 @@ class SNVPerturbationModel(nn.Module):
         signs = torch.sign(G[row_idx, col_idx]).unsqueeze(1).float()  # [num_cell_snv_pairs, 1] in {-1,1}
 
         # conditional embedding
-        cond_inp = torch.cat([z_gather, e_gather], dim=1)   # [num_cell_snv_pairs, latent_dim+snv_emb_dim]
-        e_cond = self.cond_mlp(cond_inp)                    # [num_cell_snv_pairs, snv_emb_dim]
+        e_cond = self.condition_embedding(z_gather, e_gather)
 
         # attention logits
         attn_inp = torch.cat([z_gather, e_cond], dim=1)     # [num_cell_snv_pairs, latent_dim+snv_emb_dim]
@@ -439,6 +446,11 @@ class SNVPerturbationModel(nn.Module):
         mu = torch.exp(torch.clamp(self.decoder(decoder_inp), max=20.0))        # [batch_size, genes]
         theta = F.softplus(self.raw_theta) + 1e-5   # [genes]
         if return_delta:
+            if return_pair_energy:
+                pair_energy = (
+                    self.snv_proj(weighted_contribution).square().sum() / batch_size
+                )
+                return mu, theta, delta_latent, pair_energy
             return mu, theta, delta_latent
         return mu, theta
 
@@ -470,8 +482,7 @@ class SNVPerturbationModel(nn.Module):
             z_slice = z[cell_idx_slice]  # [pair_slice.shape[0], latent]
             snv_emb_slice = snv_embedding_matrix[snv_idx_slice]  # [pair_slice.shape[0], emb]
 
-            cond_inp = torch.cat([z_slice, snv_emb_slice], dim=1)
-            cond_emb = self.cond_mlp(cond_inp)  # [pair_slice.shape[0], emb]
+            cond_emb = self.condition_embedding(z_slice, snv_emb_slice)
 
             attn_inp = torch.cat([z_slice, cond_emb], dim=1)
             logits_slice = self.attn_mlp(attn_inp).squeeze(-1)  # [pair_slice.shape[0]]
@@ -503,6 +514,7 @@ class SNVPerturbationModel(nn.Module):
         rank_negative_snv_tensor: Optional[torch.Tensor] = None,
         delta_ratio_cap: Optional[float] = DEFAULT_DELTA_RATIO_CAP,
         delta_ratio_lambda: float = DEFAULT_DELTA_RATIO_LAMBDA,
+        pair_l2_lambda: float = 0.0,
     ) -> Tuple[torch.Tensor, ...]:
         latent_mean, latent_log_var = self.encode(expression_tensor)
 
@@ -535,9 +547,14 @@ class SNVPerturbationModel(nn.Module):
             if use_mean_latent
             else self.reparameterize(latent_mean, latent_log_var)
         )
-        reconstruction_mean, dispersion, delta_latent = self._decode_train_sparse(
-            latent_sample, snv_tensor, batch_indices, return_delta=True
+        decoded = self._decode_train_sparse(
+            latent_sample,
+            snv_tensor,
+            batch_indices,
+            return_delta=True,
+            return_pair_energy=pair_l2_lambda > 0.0,
         )
+        reconstruction_mean, dispersion, delta_latent = decoded[:3]
 
         loss = self.compute_loss(
             expression_tensor,
@@ -546,6 +563,8 @@ class SNVPerturbationModel(nn.Module):
             latent_mean,
             latent_log_var,
         )
+        if pair_l2_lambda > 0.0:
+            loss = loss + pair_l2_lambda * decoded[3]
         delta_norm = torch.norm(delta_latent, p=2, dim=1)
         z_norm = torch.norm(latent_sample, p=2, dim=1)
         delta_ratio = delta_norm / (z_norm + 1e-8)
@@ -668,6 +687,7 @@ def train_snv_perturbation_model(
     decoder_l2_sp_lambda: float = DEFAULT_DECODER_L2_SP_LAMBDA,
     delta_ratio_cap: float = DEFAULT_DELTA_RATIO_CAP,
     delta_ratio_lambda: float = DEFAULT_DELTA_RATIO_LAMBDA,
+    pair_l2_lambda: float = DEFAULT_PAIR_L2_LAMBDA,
 ):
     if device is None:
         device = get_device()
@@ -730,13 +750,14 @@ def train_snv_perturbation_model(
         log(
             "[INFO] Optimizer learning rates: non-decoder=%.6g, decoder=%.6g; "
             "decoder L2-SP lambda=%.6g (%d anchored tensors); "
-            "delta-ratio cap=%.6g, lambda=%.6g.",
+            "delta-ratio cap=%.6g, lambda=%.6g; pair-L2 lambda=%.6g.",
             lr,
             decoder_lr,
             decoder_l2_sp_lambda,
             len(decoder_l2_sp_pairs),
             delta_ratio_cap,
             delta_ratio_lambda,
+            pair_l2_lambda,
         )
     # sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
     #     opt, mode='min', factor=0.5, patience=10, min_lr=1e-6, verbose=True
@@ -782,6 +803,7 @@ def train_snv_perturbation_model(
                 batch_indices,
                 delta_ratio_cap=delta_ratio_cap,
                 delta_ratio_lambda=delta_ratio_lambda,
+                pair_l2_lambda=pair_l2_lambda,
             )
             rank_loss_scaled = torch.zeros((), device=device)
             rank_valid_count = torch.zeros((), device=device)
@@ -952,6 +974,7 @@ def main_run(
     decoder_l2_sp_lambda: float = DEFAULT_DECODER_L2_SP_LAMBDA,
     delta_ratio_cap: float = DEFAULT_DELTA_RATIO_CAP,
     delta_ratio_lambda: float = DEFAULT_DELTA_RATIO_LAMBDA,
+    pair_l2_lambda: float = DEFAULT_PAIR_L2_LAMBDA,
 ):
     os.makedirs(result_folder, exist_ok=True)
     if backbone_ckpt is None:
@@ -982,6 +1005,7 @@ def main_run(
         log(f"[INFO] Decoder L2-SP lambda: {decoder_l2_sp_lambda}")
         log(f"[INFO] Delta-ratio soft cap: {delta_ratio_cap}")
         log(f"[INFO] Delta-ratio penalty lambda: {delta_ratio_lambda}")
+        log(f"[INFO] Per-pair L2 penalty lambda: {pair_l2_lambda}")
         log("=" * 50)
 
     if model_ckpt is None:
@@ -1001,6 +1025,11 @@ def main_run(
     batch_categories = None
     if checkpoint is not None:
         saved_metadata = checkpoint["metadata"]
+        if saved_metadata.get("conditioning") != CONDITIONING_MODE:
+            raise ValueError(
+                f"Checkpoint conditioning mismatch: expected {CONDITIONING_MODE!r}, "
+                f"got {saved_metadata.get('conditioning')!r}."
+            )
         if saved_metadata["batch_key"] != rna_batch_key:
             raise ValueError(
                 f"Checkpoint batch_key mismatch: saved={saved_metadata['batch_key']!r}, "
@@ -1066,12 +1095,16 @@ def main_run(
         "n_batches": n_batches,
         "batch_emb_dim": batch_emb_dim,
     }
+    if not np.isfinite(pair_l2_lambda) or pair_l2_lambda < 0.0:
+        raise ValueError("pair_l2_lambda must be finite and greater than or equal to 0.")
     checkpoint_metadata = make_checkpoint_metadata(
         gene_names, snv_names, rna_batch_key, batch_categories, model_config
     )
     if checkpoint is not None:
         validate_checkpoint_metadata(checkpoint["metadata"], checkpoint_metadata)
         log("[INFO] Checkpoint gene/SNV identities, feature order, batch mapping and model configuration verified.")
+    checkpoint_metadata["conditioning"] = CONDITIONING_MODE
+    checkpoint_metadata["pair_l2_lambda"] = float(pair_l2_lambda)
 
     # Build DataLoader
     if isinstance(X_tensor, torch.Tensor) and isinstance(G_tensor, torch.Tensor):
@@ -1149,6 +1182,7 @@ def main_run(
             decoder_l2_sp_lambda=decoder_l2_sp_lambda,
             delta_ratio_cap=delta_ratio_cap,
             delta_ratio_lambda=delta_ratio_lambda,
+            pair_l2_lambda=pair_l2_lambda,
         )
 
         if dist.is_initialized():
@@ -1477,6 +1511,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     delta_ratio_lambda = yaml_config.get(
         "delta_ratio_lambda", DEFAULT_DELTA_RATIO_LAMBDA
     )
+    pair_l2_lambda = yaml_config.get("pair_l2_lambda", DEFAULT_PAIR_L2_LAMBDA)
     celltype_key = yaml_config.get("celltype_key", "cell_cluster")
     cluster_resolution = yaml_config.get("cluster_resolution", RESOLUTION)
     try:
@@ -1486,12 +1521,26 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         decoder_l2_sp_lambda = float(decoder_l2_sp_lambda)
         delta_ratio_cap = float(delta_ratio_cap)
         delta_ratio_lambda = float(delta_ratio_lambda)
+        pair_l2_lambda = float(pair_l2_lambda)
     except (TypeError, ValueError):
         parser.error(
             "rank_lambda_max, rank_margin_max, decoder_lr, "
-            "decoder_l2_sp_lambda, delta_ratio_cap, and delta_ratio_lambda "
-            "must be numeric values."
+            "decoder_l2_sp_lambda, delta_ratio_cap, delta_ratio_lambda, "
+            "and pair_l2_lambda must be numeric values."
         )
+    if not all(
+        np.isfinite(val)
+        for val in (
+            rank_lambda_max,
+            rank_margin_max,
+            decoder_lr,
+            decoder_l2_sp_lambda,
+            delta_ratio_cap,
+            delta_ratio_lambda,
+            pair_l2_lambda,
+        )
+    ):
+        parser.error("Loss weights and learning rates must be finite numeric values.")
     if rank_lambda_max < 0.0 or rank_margin_max < 0.0:
         parser.error("rank_lambda_max and rank_margin_max must be greater than or equal to 0.")
     if decoder_lr <= 0.0:
@@ -1502,6 +1551,8 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         parser.error("delta_ratio_cap must be greater than 0.")
     if delta_ratio_lambda < 0.0:
         parser.error("delta_ratio_lambda must be greater than or equal to 0.")
+    if pair_l2_lambda < 0.0:
+        parser.error("pair_l2_lambda must be greater than or equal to 0.")
     try:
         cluster_resolution = float(cluster_resolution)
     except (TypeError, ValueError):
@@ -1647,6 +1698,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         decoder_l2_sp_lambda=decoder_l2_sp_lambda,
         delta_ratio_cap=delta_ratio_cap,
         delta_ratio_lambda=delta_ratio_lambda,
+        pair_l2_lambda=pair_l2_lambda,
     )
     log("[INFO] Finished all workflow!")
 
