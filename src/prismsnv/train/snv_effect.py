@@ -14,6 +14,7 @@ import yaml
 from anndata import AnnData, read_h5ad
 from numba.core.errors import NumbaPendingDeprecationWarning
 from scipy import sparse
+from sklearn.cluster import KMeans
 from torch.nn.parallel import DistributedDataParallel
 
 warnings.filterwarnings(
@@ -103,6 +104,8 @@ COSINE_DISTANCE_SCORE_COLUMN = "score_cosine_distance"
 
 DEFAULT_SNV_EMB_DIM = 16
 DEFAULT_SNV_L2_LAMBDA = 1.0
+DEFAULT_N_BASAL_CLUSTERS = 5
+MIN_BASAL_GROUP_CELLS = 20
 DEFAULT_VAL_FRACTION = 0.1
 DEFAULT_EARLY_STOP_PATIENCE = 15
 
@@ -209,6 +212,97 @@ def _to_csr_matrix(matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix]) -> 
         csr = sparse.csr_matrix(np.asarray(matrix, dtype=np.float32))
     csr.eliminate_zeros()
     return csr
+
+
+def _row_log_umi(
+    rna_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
+) -> np.ndarray:
+    """Compute per-cell ``log1p(total UMI)`` without densifying sparse RNA matrices."""
+    if sparse.issparse(rna_matrix):
+        totals = np.asarray(rna_matrix.sum(axis=1)).ravel().astype(np.float64)
+    elif isinstance(rna_matrix, torch.Tensor):
+        totals = rna_matrix.detach().sum(dim=1).cpu().numpy().astype(np.float64)
+    else:
+        totals = np.asarray(rna_matrix, dtype=np.float64).sum(axis=1).ravel()
+    return np.log1p(np.maximum(totals, 0.0))
+
+
+def _assign_coarse_basal_clusters(
+    z_obs: np.ndarray,
+    log_umi: np.ndarray,
+    train_indices: np.ndarray,
+    n_basal_clusters: int,
+    seed: int,
+    device: torch.device,
+    use_distributed: bool = False,
+    rank: int = 0,
+) -> Tuple[np.ndarray, int]:
+    """Partition cells into coarse macro-lineages via UMI-residualized KMeans fitted on training cells."""
+    n_cells = z_obs.shape[0]
+    k_eff = min(int(n_basal_clusters), max(1, len(train_indices) // 2))
+    if k_eff <= 1:
+        return np.zeros(n_cells, dtype=np.int64), 1
+
+    if (not use_distributed) or rank == 0:
+        u_tr = log_umi[train_indices]
+        z_tr = z_obs[train_indices].astype(np.float64)
+        u_mean = float(u_tr.mean())
+        z_mean = z_tr.mean(axis=0, keepdims=True)
+        u_tr_c = u_tr - u_mean
+        z_tr_c = z_tr - z_mean
+        denom = float(u_tr_c @ u_tr_c)
+        if denom > 1e-12:
+            beta = (u_tr_c @ z_tr_c) / denom
+            z_tr_res = (z_tr_c - np.outer(u_tr_c, beta)).astype(np.float32)
+            z_all_res = (
+                (z_obs.astype(np.float64) - z_mean)
+                - np.outer(log_umi - u_mean, beta)
+            ).astype(np.float32)
+        else:
+            z_tr_res = z_tr_c.astype(np.float32)
+            z_all_res = (z_obs.astype(np.float64) - z_mean).astype(np.float32)
+
+        km = KMeans(n_clusters=k_eff, n_init=20, random_state=seed)
+        km.fit(z_tr_res)
+        lineage_ids = km.predict(z_all_res).astype(np.int64)
+    else:
+        lineage_ids = np.zeros(n_cells, dtype=np.int64)
+
+    if use_distributed:
+        lineage_tensor = torch.from_numpy(lineage_ids).to(device=device, dtype=torch.int64)
+        dist.broadcast(lineage_tensor, src=0)
+        lineage_ids = lineage_tensor.cpu().numpy().astype(np.int64)
+
+    return lineage_ids, k_eff
+
+
+def _estimate_group_alt_fractions(
+    g_csr: sparse.csr_matrix,
+    group_array: np.ndarray,
+    train_indices: np.ndarray,
+    p_batch: np.ndarray,
+    k_clusters: int,
+) -> np.ndarray:
+    """Estimate per-(batch, coarse cluster, SNV) alt fractions on training cells with batch fallback."""
+    if k_clusters <= 1:
+        return p_batch
+    g_train = g_csr[train_indices]
+    grp_train = group_array[train_indices]
+    n_batches, n_snvs = p_batch.shape
+    n_groups = n_batches * k_clusters
+    p_group = np.empty((n_groups, n_snvs), dtype=np.float32)
+    for gid in range(n_groups):
+        p_group[gid] = p_batch[gid // k_clusters]
+        mask = grp_train == gid
+        if not np.any(mask):
+            continue
+        sub = g_train[mask]
+        pos = np.asarray((sub == 1).sum(axis=0)).ravel().astype(np.float64)
+        neg = np.asarray((sub == -1).sum(axis=0)).ravel().astype(np.float64)
+        tot = pos + neg
+        has_obs = tot > 0
+        p_group[gid, has_obs] = (pos[has_obs] / tot[has_obs]).astype(np.float32)
+    return p_group
 
 
 def _estimate_batch_alt_fractions(
@@ -574,6 +668,7 @@ def train_snv_perturbation_model(
     device: Optional[torch.device] = None,
     clip_grad: float = 5.0,
     snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
+    n_basal_clusters: int = DEFAULT_N_BASAL_CLUSTERS,
     val_fraction: float = DEFAULT_VAL_FRACTION,
     early_stop_patience: int = DEFAULT_EARLY_STOP_PATIENCE,
     world_size: int = 1,
@@ -583,6 +678,8 @@ def train_snv_perturbation_model(
     """Train the basal-latent decoupled SNV model with per-SNV ridge and validation early stopping."""
     if device is None:
         device = get_device()
+    if int(n_basal_clusters) < 1:
+        raise ValueError(f"n_basal_clusters must be >= 1 (got {n_basal_clusters}).")
 
     target_model = model.module if isinstance(model, DistributedDataParallel) else model
     is_rank0 = (not use_distributed) or rank == 0
@@ -600,7 +697,7 @@ def train_snv_perturbation_model(
         batch_array, val_fraction=val_fraction, seed=split_seed
     )
 
-    # Precompute frozen RNA encoder posterior means once.
+    # Precompute frozen RNA encoder posterior means and library sizes once.
     target_model.eval()
     z_obs = _encode_latent_representation(
         model=target_model,
@@ -608,28 +705,58 @@ def train_snv_perturbation_model(
         device=device,
         batch_size=max(256, batch_size),
     ).numpy()
+    log_umi = _row_log_umi(rna_matrix)
 
-    # Estimate per-batch basal latent means strictly on training cells.
-    basal_means = np.zeros((target_model.n_batches, target_model.latent_dim), dtype=np.float32)
+    # Fit coarse UMI-residualized macro-lineage clusters strictly on training cells.
+    lineage_ids, k_eff = _assign_coarse_basal_clusters(
+        z_obs=z_obs,
+        log_umi=log_umi,
+        train_indices=train_idx,
+        n_basal_clusters=int(n_basal_clusters),
+        seed=split_seed,
+        device=device,
+        use_distributed=use_distributed,
+        rank=rank,
+    )
+    group_array = batch_array * k_eff + lineage_ids
+    n_groups = target_model.n_batches * k_eff
+
+    # Estimate per-batch and per-(batch, coarse cluster) basal latent means on training cells.
+    batch_means = np.zeros((target_model.n_batches, target_model.latent_dim), dtype=np.float32)
     global_mean = z_obs[train_idx].mean(axis=0).astype(np.float32)
     for batch_id in range(target_model.n_batches):
         mask = batch_array[train_idx] == batch_id
-        basal_means[batch_id] = (
+        batch_means[batch_id] = (
             z_obs[train_idx[mask]].mean(axis=0).astype(np.float32)
             if np.any(mask)
             else global_mean
         )
-    target_model.batch_basal_latent.copy_(torch.from_numpy(basal_means).to(device))
+    target_model.batch_basal_latent.copy_(torch.from_numpy(batch_means).to(device))
 
-    # Estimate per-batch covered allele fractions strictly on training cells.
+    if k_eff == 1:
+        group_basal_means = batch_means
+    else:
+        group_basal_means = np.empty((n_groups, target_model.latent_dim), dtype=np.float32)
+        for gid in range(n_groups):
+            mask = group_array[train_idx] == gid
+            group_basal_means[gid] = (
+                z_obs[train_idx[mask]].mean(axis=0).astype(np.float32)
+                if int(mask.sum()) >= MIN_BASAL_GROUP_CELLS
+                else batch_means[gid // k_eff]
+            )
+
+    # Estimate covered allele fractions on training cells per (batch, coarse cluster).
     g_csr = _to_csr_matrix(snv_matrix)
-    p_mat = _estimate_batch_alt_fractions(
+    p_batch = _estimate_batch_alt_fractions(
         g_csr, batch_array, train_idx, target_model.n_batches
     )
-    target_model.batch_alt_fraction.copy_(torch.from_numpy(p_mat).to(device))
-    g_centered = _build_centered_snv_csr(g_csr, batch_array, p_mat)
+    target_model.batch_alt_fraction.copy_(torch.from_numpy(p_batch).to(device))
+    p_group = _estimate_group_alt_fractions(
+        g_csr, group_array, train_idx, p_batch, k_clusters=k_eff
+    )
+    g_centered = _build_centered_snv_csr(g_csr, group_array, p_group)
 
-    z_basal = basal_means[batch_array]
+    z_basal = group_basal_means[group_array]
     z_target_gpu = torch.from_numpy((z_obs - z_basal).astype(np.float32)).to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -638,13 +765,14 @@ def train_snv_perturbation_model(
     if is_rank0:
         log(
             "[INFO] Basal-latent training: cells=%d (train=%d, val=%d), batch_size=%d, "
-            "lr=%.6g, snv_l2_lambda=%.6g, patience=%d.",
+            "lr=%.6g, snv_l2_lambda=%.6g, n_basal_clusters=%d, patience=%d.",
             n_cells,
             len(train_idx),
             len(val_idx),
             batch_size,
             lr,
             snv_l2_lambda,
+            k_eff,
             early_stop_patience,
         )
 
@@ -787,11 +915,14 @@ def main_run(
     snv_batch_key: str = "sample",
     cluster_resolution: float = RESOLUTION,
     snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
+    n_basal_clusters: int = DEFAULT_N_BASAL_CLUSTERS,
 ):
     if not freeze_encoder:
         raise ValueError(
             "freeze_encoder=False is not supported; the RNA backbone is always frozen."
         )
+    if int(n_basal_clusters) < 1:
+        raise ValueError(f"n_basal_clusters must be >= 1 (got {n_basal_clusters}).")
     del score_attn_batch
     os.makedirs(result_folder, exist_ok=True)
     if backbone_ckpt is None:
@@ -818,6 +949,7 @@ def main_run(
         log("[INFO] Formulation: basal-latent decoupling + per-batch covered-centered alleles")
         log(f"[INFO] SNV embedding dim: {snv_emb_dim}")
         log(f"[INFO] Per-SNV L2 ridge lambda: {snv_l2_lambda}")
+        log(f"[INFO] Coarse basal clusters per sample: {n_basal_clusters}")
         log("=" * 50)
 
     if model_ckpt is None:
@@ -960,6 +1092,7 @@ def main_run(
             device=device,
             clip_grad=5.0,
             snv_l2_lambda=snv_l2_lambda,
+            n_basal_clusters=n_basal_clusters,
             world_size=world_size,
             rank=rank,
             use_distributed=use_distributed,
@@ -1268,6 +1401,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     attn_batch = yaml_config.get("attn_batch", 256)
     score_cell_batch = yaml_config.get("score_cell_batch", attn_batch)
     snv_l2_lambda = yaml_config.get("snv_l2_lambda", DEFAULT_SNV_L2_LAMBDA)
+    n_basal_clusters = yaml_config.get("n_basal_clusters", DEFAULT_N_BASAL_CLUSTERS)
     celltype_key = yaml_config.get("celltype_key", "cell_cluster")
     cluster_resolution = yaml_config.get("cluster_resolution", RESOLUTION)
     try:
@@ -1305,10 +1439,11 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         snv_emb_dim = int(snv_emb_dim)
         top_k_attention = int(top_k_attention)
         attn_batch = int(attn_batch)
+        n_basal_clusters = int(n_basal_clusters)
     except (TypeError, ValueError):
         parser.error(
             "min_cnt, n_top, batch_size_train, num_epochs, latent_dim, snv_emb_dim, "
-            "top_k_attention, and attn_batch must be integer values."
+            "top_k_attention, attn_batch, and n_basal_clusters must be integer values."
         )
     for int_key, int_value in (
         ("min_cnt", min_cnt),
@@ -1318,6 +1453,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         ("snv_emb_dim", snv_emb_dim),
         ("top_k_attention", top_k_attention),
         ("attn_batch", attn_batch),
+        ("n_basal_clusters", n_basal_clusters),
     ):
         if int_value <= 0:
             parser.error(
@@ -1418,6 +1554,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         rna_batch_key=rna_batch_key,
         snv_batch_key=snv_batch_key,
         snv_l2_lambda=snv_l2_lambda,
+        n_basal_clusters=n_basal_clusters,
     )
     log("[INFO] Finished all workflow!")
 

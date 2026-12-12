@@ -67,6 +67,8 @@ snv_eff:
   snv_emb_dim: 16
   # Per-SNV L2 ridge penalty weight on projected latent shift vectors; set to 0 to disable.
   snv_l2_lambda: 1.0
+  # Number of coarse UMI-residualized RNA clusters per sample for basal decoupling (1 = sample mean only).
+  n_basal_clusters: 5
   # Number of SNVs retained by latent-contribution screening.
   top_k_attention: 5000
   # Cell batch size for RNA encoding and per-cell SNV scoring.
