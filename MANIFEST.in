@@ -1,5 +1,6 @@
 include README.md
 include LICENSE
 include LOGO.png
+include footer.svg
 recursive-include src/prismsnv/preprocess *.sh
 recursive-include src/prismsnv/preprocess/vendor *.jar *.txt *.md
