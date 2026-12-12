@@ -18,7 +18,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 warnings.filterwarnings(
     "ignore",
-    category=NumbaPendingDeprecationWarning
+    category=NumbaPendingDeprecationWarning,
 )
 
 try:
@@ -33,7 +33,6 @@ try:
         RESOLUTION,
         _align_celltypes_for_scores,
         _distributed_env_ready,
-        _dense_batch_from_matrix,
         _encode_latent_representation,
         _filter_snv_to_standard_chromosomes,
         _normalise_score_column_minmax,
@@ -43,6 +42,7 @@ try:
         _strip_distributed_prefix,
         align_adata_rna_with_genes,
         batch_score_snvs_by_cell,
+        chunk_iter,
         cluster_cells,
         compute_cell_perturbation_scores,
         filter_highly_cooccurring_snvs_by_celltype,
@@ -50,15 +50,11 @@ try:
         get_device,
         log,
         log_model_parameter_summary,
-        make_lazy_collate_fn,
-        LazyAnndataDataset,
         plot_cell_perturbation_umap,
         resolve_eval_only_checkpoint,
         score_by_celltype,
         set_seed,
         tensors_from_anndata,
-        chunk_iter,
-        warmup_cosine_lr,
     )
 except ImportError:
     from checkpoint import (
@@ -72,7 +68,6 @@ except ImportError:
         RESOLUTION,
         _align_celltypes_for_scores,
         _distributed_env_ready,
-        _dense_batch_from_matrix,
         _encode_latent_representation,
         _filter_snv_to_standard_chromosomes,
         _normalise_score_column_minmax,
@@ -82,6 +77,7 @@ except ImportError:
         _strip_distributed_prefix,
         align_adata_rna_with_genes,
         batch_score_snvs_by_cell,
+        chunk_iter,
         cluster_cells,
         compute_cell_perturbation_scores,
         filter_highly_cooccurring_snvs_by_celltype,
@@ -89,51 +85,30 @@ except ImportError:
         get_device,
         log,
         log_model_parameter_summary,
-        make_lazy_collate_fn,
-        LazyAnndataDataset,
         plot_cell_perturbation_umap,
         resolve_eval_only_checkpoint,
         score_by_celltype,
         set_seed,
         tensors_from_anndata,
-        chunk_iter,
-        warmup_cosine_lr,
     )
 
-# Utilities for transferring a pre-trained RNA backbone
 try:  # pragma: no cover - import resolution differs for package/script usage
-    from .pre_train import (
-        safe_load_backbone_into_snv_model,
-        freeze_encoder_only,
-    )
+    from .pre_train import safe_load_backbone_into_snv_model
 except ImportError:  # pragma: no cover - fallback when executed as a script
-    from pre_train import (  # type: ignore
-        safe_load_backbone_into_snv_model,
-        freeze_encoder_only,
-    )
+    from pre_train import safe_load_backbone_into_snv_model  # type: ignore
 
 
-# Utilities
-SCORE_COLUMN = "score_euclidean"  # score_cosine_distance / score_euclidean
+SCORE_COLUMN = "score_euclidean"
 COSINE_DISTANCE_SCORE_COLUMN = "score_cosine_distance"
 
-
-RANK_LOSS_ENABLED = True
-RANK_LAMBDA_MAX = 0.05
-RANK_MARGIN_MAX = 0.05
-RANK_WARMUP_EPOCHS = 10
-RANK_MIN_DIFF_SNV = 5
-RANK_START_EPOCH = 11
-DEFAULT_DECODER_LR = 1e-4
-DEFAULT_DECODER_L2_SP_LAMBDA = 1e-4
-DEFAULT_DELTA_RATIO_CAP = 0.8
-DEFAULT_DELTA_RATIO_LAMBDA = 100.0
-DEFAULT_PAIR_L2_LAMBDA = 4.5
+DEFAULT_SNV_EMB_DIM = 16
+DEFAULT_SNV_L2_LAMBDA = 1.0
+DEFAULT_VAL_FRACTION = 0.1
+DEFAULT_EARLY_STOP_PATIENCE = 15
 
 
 def _save_snv_name_array(path: str, snv_names: Iterable[str], label: str) -> None:
     """Save the SNV order used by a checkpoint as a plain NumPy string array."""
-
     parent_dir = os.path.dirname(path)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
@@ -142,9 +117,9 @@ def _save_snv_name_array(path: str, snv_names: Iterable[str], label: str) -> Non
     log(f"[INFO] Saved {label} ({snv_array.size} SNVs) to: {path}")
 
 
-def _setup_distributed_training(device: Optional[torch.device] = None) -> Tuple[
-    bool, int, int, torch.device
-]:
+def _setup_distributed_training(
+    device: Optional[torch.device] = None,
+) -> Tuple[bool, int, int, torch.device]:
     if not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA is required for snv_effect.py. Please run this workflow in a CUDA-enabled environment."
@@ -163,9 +138,11 @@ def _setup_distributed_training(device: Optional[torch.device] = None) -> Tuple[
     )
 
     if can_initialise and not dist.is_initialized():
-        dist.init_process_group(backend="nccl",
-                                init_method="env://",
-                                timeout=datetime.timedelta(hours=5))
+        dist.init_process_group(
+            backend="nccl",
+            init_method="env://",
+            timeout=datetime.timedelta(hours=5),
+        )
 
     if dist.is_initialized():
         world_size = dist.get_world_size()
@@ -180,6 +157,146 @@ def _setup_distributed_training(device: Optional[torch.device] = None) -> Tuple[
     return use_distributed, rank, world_size, device
 
 
+def _load_backbone_batch_embedding(
+    model: nn.Module,
+    backbone_ckpt: str,
+    device: Optional[Union[str, torch.device]] = "cuda",
+) -> None:
+    """Calibrate frozen decoder batch embeddings from the pretrained backbone."""
+    map_location = device if device is not None else "cpu"
+    ckpt_sd = torch.load(backbone_ckpt, map_location=map_location)
+    weight = ckpt_sd.get("batch_emb.weight") if isinstance(ckpt_sd, dict) else None
+    if not isinstance(weight, torch.Tensor):
+        return
+    target = model.batch_emb.weight
+    if weight.shape == target.shape:
+        with torch.no_grad():
+            target.copy_(weight.to(device=target.device, dtype=target.dtype))
+        log("[Transfer] Copied batch_emb.weight with matching batch count.")
+    elif weight.ndim == 2 and weight.shape[1] == target.shape[1]:
+        with torch.no_grad():
+            mean_vec = weight.mean(dim=0, keepdim=True).to(
+                device=target.device, dtype=target.dtype
+            )
+            target.copy_(mean_vec.expand_as(target))
+        log(
+            "[Transfer] Initialized batch_emb.weight from pretrained mean vector "
+            "(pretrained batches=%d, target batches=%d).",
+            weight.shape[0],
+            target.shape[0],
+        )
+
+
+def _freeze_rna_backbone(model: nn.Module) -> list[nn.Parameter]:
+    """Freeze RNA encoder/decoder parameters and train only the SNV latent-shift branch."""
+    trainable_prefixes = ("snv_embedding.", "snv_proj.")
+    trainables = []
+    for name, parameter in model.named_parameters():
+        is_snv_param = name.startswith(trainable_prefixes)
+        parameter.requires_grad = is_snv_param
+        if is_snv_param:
+            trainables.append(parameter)
+    return trainables
+
+
+def _to_csr_matrix(matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix]) -> sparse.csr_matrix:
+    """Convert dense or sparse SNV matrices to a float32 CSR matrix."""
+    if sparse.issparse(matrix):
+        csr = matrix.tocsr().astype(np.float32)
+    elif isinstance(matrix, torch.Tensor):
+        csr = sparse.csr_matrix(matrix.detach().cpu().numpy().astype(np.float32))
+    else:
+        csr = sparse.csr_matrix(np.asarray(matrix, dtype=np.float32))
+    csr.eliminate_zeros()
+    return csr
+
+
+def _estimate_batch_alt_fractions(
+    g_csr: sparse.csr_matrix,
+    batch_array: np.ndarray,
+    train_indices: np.ndarray,
+    n_batches: int,
+) -> np.ndarray:
+    """Estimate per-(batch, SNV) alt-allele fractions strictly on training cells."""
+    g_train = g_csr[train_indices]
+    b_train = batch_array[train_indices]
+    n_snvs = g_train.shape[1]
+
+    pos_global = np.asarray((g_train == 1).sum(axis=0)).ravel().astype(np.float64)
+    neg_global = np.asarray((g_train == -1).sum(axis=0)).ravel().astype(np.float64)
+    tot_global = pos_global + neg_global
+    p_global = np.divide(
+        pos_global,
+        tot_global,
+        out=np.full(n_snvs, 0.5, dtype=np.float64),
+        where=tot_global > 0,
+    )
+
+    p_mat = np.tile(p_global[None, :], (n_batches, 1))
+    for batch_id in range(n_batches):
+        mask = b_train == batch_id
+        if not np.any(mask):
+            continue
+        sub = g_train[mask]
+        pos = np.asarray((sub == 1).sum(axis=0)).ravel().astype(np.float64)
+        neg = np.asarray((sub == -1).sum(axis=0)).ravel().astype(np.float64)
+        tot = pos + neg
+        has_obs = tot > 0
+        p_mat[batch_id, has_obs] = pos[has_obs] / tot[has_obs]
+    return p_mat.astype(np.float32)
+
+
+def _build_centered_snv_csr(
+    g_csr: sparse.csr_matrix,
+    batch_array: np.ndarray,
+    p_mat: np.ndarray,
+) -> sparse.csr_matrix:
+    """Transform {-1, 0, +1} genotypes into per-batch covered-centered coefficients.
+
+    For each observed entry in batch ``b`` and locus ``j`` with alt fraction ``p``:
+    ``+1 -> +2 * (1 - p)`` and ``-1 -> -2 * p``. This keeps the counterfactual flip
+    step identically ``2.0`` while ensuring zero mean across covered cells in each batch.
+    """
+    rows = np.repeat(np.arange(g_csr.shape[0], dtype=np.int64), np.diff(g_csr.indptr))
+    cols = g_csr.indices
+    vals = g_csr.data
+    p = p_mat[batch_array[rows], cols]
+    centered = np.where(vals > 0, 2.0 * (1.0 - p), -2.0 * p).astype(np.float32)
+    return sparse.csr_matrix(
+        (centered, g_csr.indices.copy(), g_csr.indptr.copy()),
+        shape=g_csr.shape,
+        dtype=np.float32,
+    )
+
+
+def _stratified_train_val_split(
+    batch_array: np.ndarray,
+    val_fraction: float = DEFAULT_VAL_FRACTION,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build a deterministic batch-stratified train/validation cell split."""
+    n_cells = len(batch_array)
+    rng = np.random.default_rng(seed)
+    train_parts = []
+    val_parts = []
+
+    for batch_id in sorted(np.unique(batch_array).tolist()):
+        rows = np.flatnonzero(batch_array == batch_id).copy()
+        rng.shuffle(rows)
+        n_val = max(1, int(round(val_fraction * len(rows)))) if len(rows) >= 5 else 0
+        val_parts.append(rows[:n_val])
+        train_parts.append(rows[n_val:])
+
+    train_idx = np.sort(np.concatenate(train_parts)) if train_parts else np.arange(n_cells)
+    val_idx = np.sort(np.concatenate(val_parts)) if val_parts else np.empty(0, dtype=np.int64)
+    if val_idx.size == 0 and n_cells >= 10:
+        perm = rng.permutation(n_cells)
+        n_val = max(1, int(round(val_fraction * n_cells)))
+        val_idx = np.sort(perm[:n_val])
+        train_idx = np.sort(perm[n_val:])
+    return train_idx, val_idx
+
+
 @torch.no_grad()
 def mean_latent_contribution_per_snv(
     model: nn.Module,
@@ -189,81 +306,23 @@ def mean_latent_contribution_per_snv(
     pair_chunk: int = DEFAULT_PAIR_CHUNK,
     device: Optional[torch.device] = None,
 ) -> np.ndarray:
-    """Compute mean latent flip contribution per SNV across observed cells."""
+    """Compute exact latent flip magnitude ``2 * ||W e_j||_2`` for observed SNVs."""
+    del rna_matrix, batch_size, pair_chunk
     if device is None:
         device = next(model.parameters()).device
 
     model.eval()
+    projected = model.snv_proj(model.snv_embedding.weight.to(device))
+    flip_norms = (2.0 * torch.linalg.vector_norm(projected, ord=2, dim=1)).cpu().numpy()
 
-    num_snvs = snv_matrix.shape[1]
-    sum_contribution = torch.zeros(num_snvs, device=device)
-    count_contribution = torch.zeros(num_snvs, device=device)
+    if sparse.issparse(snv_matrix):
+        observed = np.asarray((snv_matrix != 0).sum(axis=0)).ravel() > 0
+    elif isinstance(snv_matrix, torch.Tensor):
+        observed = (snv_matrix != 0).any(dim=0).cpu().numpy()
+    else:
+        observed = np.asarray(snv_matrix != 0).any(axis=0).ravel()
 
-    snv_embedding_matrix = model.snv_embedding.weight.to(device)
-    projection_weight = model.snv_proj.weight.to(device)
-
-    num_cells = rna_matrix.shape[0]
-    for batch_start, batch_end in chunk_iter(num_cells, batch_size):
-        expression_batch = _dense_batch_from_matrix(
-            rna_matrix,
-            slice(batch_start, batch_end),
-            torch.float32,
-            device=device,
-        )
-        snv_batch = _dense_batch_from_matrix(
-            snv_matrix,
-            slice(batch_start, batch_end),
-            torch.float32,
-            device=device,
-        )
-
-        latent_mean, _latent_log_var = model.encode(expression_batch)
-        nonzero_pairs = (snv_batch != 0).nonzero(as_tuple=False)
-        if nonzero_pairs.numel() == 0:
-            continue
-
-        num_pairs = nonzero_pairs.shape[0]
-        logits = torch.empty(num_pairs, device=device)
-        projected_norms = torch.empty(num_pairs, device=device)
-
-        for pair_start, pair_end in chunk_iter(num_pairs, pair_chunk):
-            cell_index_slice = nonzero_pairs[pair_start:pair_end, 0]
-            snv_index_slice = nonzero_pairs[pair_start:pair_end, 1]
-
-            z_gather = latent_mean[cell_index_slice]
-            e_gather = snv_embedding_matrix[snv_index_slice]
-            e_cond = model.condition_embedding(z_gather, e_gather)
-
-            attn_inp = torch.cat([z_gather, e_cond], dim=1)
-            logits[pair_start:pair_end] = model.attn_mlp(attn_inp).squeeze(-1)
-
-            # Projection bias cancels between observed and sign-flipped states.
-            projected = F.linear(e_cond, projection_weight, bias=None)
-            projected_norms[pair_start:pair_end] = torch.linalg.vector_norm(
-                projected,
-                ord=2,
-                dim=1,
-            )
-
-        attention_weights = torch.sigmoid(logits)
-        latent_contribution = 2.0 * attention_weights * projected_norms
-
-        segment_snv_indices = nonzero_pairs[:, 1]
-        sum_contribution.index_add_(
-            0,
-            segment_snv_indices,
-            latent_contribution,
-        )
-        count_contribution.index_add_(
-            0,
-            segment_snv_indices,
-            torch.ones_like(latent_contribution),
-        )
-
-    mean_contribution = (
-        sum_contribution / torch.clamp(count_contribution, min=1.0)
-    ).clamp(min=0.0)
-    return mean_contribution.detach().cpu().numpy()
+    return np.where(observed, flip_norms, 0.0).astype(np.float32, copy=False)
 
 
 def rank_snvs_by_latent_contribution(
@@ -276,7 +335,7 @@ def rank_snvs_by_latent_contribution(
     pair_chunk: int = DEFAULT_PAIR_CHUNK,
     device: Optional[torch.device] = None,
 ) -> pd.DataFrame:
-    """Rank SNVs by their mean latent flip contribution."""
+    """Rank SNVs by their latent flip contribution."""
     scores = mean_latent_contribution_per_snv(
         model,
         rna_matrix,
@@ -296,18 +355,14 @@ def rank_snvs_by_latent_contribution(
 
 
 class SNVPerturbationModel(nn.Module):
-    """
-    Attention-based SNV perturbation model.
-    Training: dense attention decode (batch-level).
-    Inference: sparse decode to save memory (avoids [batch, n_snvs, *] tensors).
-    """
+    """Basal-latent decoupled SNV perturbation model with per-batch covered-centered alleles."""
 
     def __init__(
         self,
         n_genes: int,
         n_snvs: int,
         latent_dim: int = 128,
-        snv_emb_dim: int = 64,
+        snv_emb_dim: int = DEFAULT_SNV_EMB_DIM,
         n_batches: int = 1,
         batch_emb_dim: int = 16,
     ):
@@ -319,7 +374,7 @@ class SNVPerturbationModel(nn.Module):
         self.n_batches = max(1, int(n_batches))
         self.batch_emb_dim = int(batch_emb_dim)
 
-        # Encoder q(z|x)
+        # Frozen pretrained RNA encoder q(z|x)
         self.encoder = nn.Sequential(
             nn.Linear(n_genes, 512),
             nn.LayerNorm(512),
@@ -332,42 +387,29 @@ class SNVPerturbationModel(nn.Module):
         self.encoder_mu = nn.Linear(256, latent_dim)
         self.encoder_log_var = nn.Linear(256, latent_dim)
 
-        # SNV embedding & attention head
+        # Low-rank SNV embedding and bias-free latent projection
         self.snv_embedding = nn.Embedding(n_snvs, snv_emb_dim)
-        self.attn_mlp = nn.Sequential(
-            nn.Linear(latent_dim + snv_emb_dim, 128),
-            nn.Tanh(),
-            nn.Dropout(0.05),
-            nn.Linear(128, 1),
-        )
-        # Cell context modulates each SNV embedding coordinate without a zero-embedding intercept.
-        self.cond_mlp = nn.Sequential(
-            nn.Linear(self.latent_dim, self.snv_emb_dim),
-            nn.SiLU(),  # SiLU yields smoother gradients
-            nn.Dropout(0.05),
-            nn.Linear(self.snv_emb_dim, self.snv_emb_dim),
-        )
-
-        # Project SNV-embedding contribution to latent space
+        nn.init.normal_(self.snv_embedding.weight, mean=0.0, std=0.01)
         self.snv_proj = nn.Linear(snv_emb_dim, latent_dim, bias=False)
 
-        # Decoder p(x|z)
+        # Frozen pretrained RNA decoder p(x|z, batch)
         self.batch_emb = nn.Embedding(self.n_batches, self.batch_emb_dim)
         self.decoder = nn.Sequential(
             nn.Linear(latent_dim + self.batch_emb_dim, 256),
             nn.ReLU(),
             nn.Linear(256, n_genes),
         )
+        self.raw_theta = nn.Parameter(torch.zeros(n_genes))
 
-        # Gene-wise dispersion (stable via softplus)
-        self.raw_theta = nn.Parameter(
-            torch.zeros(n_genes)
-        )  # theta = softplus(raw_theta)
-
-    def condition_embedding(
-        self, latent: torch.Tensor, embedding: torch.Tensor
-    ) -> torch.Tensor:
-        return embedding * (1.0 + torch.tanh(self.cond_mlp(latent)))
+        # Training-derived buffers persisted inside checkpoints for leak-free evaluation
+        self.register_buffer(
+            "batch_alt_fraction",
+            torch.full((self.n_batches, self.n_snvs), 0.5, dtype=torch.float32),
+        )
+        self.register_buffer(
+            "batch_basal_latent",
+            torch.zeros((self.n_batches, self.latent_dim), dtype=torch.float32),
+        )
 
     def encode(self, input_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         hidden_representation = self.encoder(input_tensor)
@@ -375,582 +417,359 @@ class SNVPerturbationModel(nn.Module):
         log_variance = self.encoder_log_var(hidden_representation)
         return mean, log_variance
 
-    def reparameterize(self, mean: torch.Tensor, log_variance: torch.Tensor) -> torch.Tensor:
+    def reparameterize(
+        self, mean: torch.Tensor, log_variance: torch.Tensor
+    ) -> torch.Tensor:
         std_dev = torch.exp(0.5 * log_variance)
         noise = torch.randn_like(std_dev)
         return mean + noise * std_dev
 
-    def _decode_train_sparse(
+    def allele_coefficient(
+        self,
+        observed: torch.Tensor,
+        batch_indices: torch.Tensor,
+        snv_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Map non-zero alleles in {-1, +1} to per-batch zero-mean covered coefficients."""
+        p = self.batch_alt_fraction[batch_indices, snv_indices]
+        return torch.where(observed > 0, 2.0 * (1.0 - p), -2.0 * p).unsqueeze(1)
+
+    def compute_delta_latent_from_bag(
+        self,
+        bag_indices: torch.Tensor,
+        bag_offsets: torch.Tensor,
+        bag_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute latent shifts from sparse CSR embedding-bag inputs."""
+        weighted_emb = F.embedding_bag(
+            bag_indices,
+            self.snv_embedding.weight,
+            offsets=bag_offsets,
+            mode="sum",
+            per_sample_weights=bag_weights,
+        )
+        return self.snv_proj(weighted_emb)
+
+    def compute_delta_latent(
+        self,
+        G: torch.Tensor,
+        batch_indices: torch.Tensor,
+        pair_chunk: int = DEFAULT_PAIR_CHUNK,
+    ) -> torch.Tensor:
+        """Compute per-cell latent shifts from a {-1, 0, +1} SNV tensor."""
+        del pair_chunk
+        device = G.device
+        batch_size = G.shape[0]
+        batch_long = batch_indices.to(device=device, dtype=torch.long)
+        nonzero_mask = G != 0
+        nonzero_pairs = nonzero_mask.nonzero(as_tuple=False)
+        if nonzero_pairs.numel() == 0:
+            return torch.zeros(
+                (batch_size, self.latent_dim),
+                device=device,
+                dtype=self.snv_embedding.weight.dtype,
+            )
+
+        cell_idx = nonzero_pairs[:, 0]
+        snv_idx = nonzero_pairs[:, 1]
+        weights = self.allele_coefficient(
+            G[cell_idx, snv_idx], batch_long[cell_idx], snv_idx
+        ).squeeze(1)
+        counts = nonzero_mask.sum(dim=1, dtype=torch.long)
+        offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)[:-1]])
+        return self.compute_delta_latent_from_bag(snv_idx, offsets, weights)
+
+    @torch.no_grad()
+    def decode_latent(
+        self,
+        z: torch.Tensor,
+        batch_indices: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Decode latent states into negative-binomial gene expression parameters."""
+        batch_long = batch_indices.to(device=z.device, dtype=torch.long)
+        batch_embedding = self.batch_emb(batch_long)
+        decoder_inp = torch.cat([z, batch_embedding], dim=1)
+        mu = torch.exp(torch.clamp(self.decoder(decoder_inp), max=20.0))
+        theta = F.softplus(self.raw_theta) + 1e-5
+        return mu, theta
+
+    @torch.no_grad()
+    def decode_sparse(
         self,
         z: torch.Tensor,
         G: torch.Tensor,
         batch_indices: torch.Tensor,
-        return_delta: bool = False,
-        return_pair_energy: bool = False,
-    ):
-        """
-        Sparse training decoder:
-        - Only compute attention and embeddings for SNVs with G != 0.
-        - Avoid constructing a massive tensor of shape [B, S, latent].
-        - Gate each observed SNV independently with a sigmoid weight.
-        """
-        batch_size, num_snvs = G.shape
-        device = z.device
-
-        batch_embedding = self.batch_emb(
-            batch_indices.to(device=device, dtype=torch.long)
-        )
-
-        # locate all non-zero SNVs
-        nz_idx = torch.nonzero(G, as_tuple=False)  # [num_cell_snv_pairs, 2] where each row is (cell_idx, snv_idx)
-        if nz_idx.shape[0] == 0:
-            # No SNVs present; return baseline directly.
-            decoder_inp = torch.cat([z, batch_embedding], dim=1)
-            mu = torch.exp(torch.clamp(self.decoder(decoder_inp), max=20.0))
-            theta = F.softplus(self.raw_theta) + 1e-5
-            if return_delta:
-                delta_latent = torch.zeros_like(z)
-                if return_pair_energy:
-                    return mu, theta, delta_latent, z.new_zeros(())
-                return mu, theta, delta_latent
-            return mu, theta
-
-        row_idx = nz_idx[:, 0]  # cell index for each (cell, SNV) pair
-        col_idx = nz_idx[:, 1]  # SNV index for each (cell, SNV) pair
-
-        # Gather the needed vectors
-        z_gather = z[row_idx]                      # [num_cell_snv_pairs, latent_dim]
-        e_gather = self.snv_embedding(col_idx)     # [num_cell_snv_pairs, snv_emb_dim]
-        signs = torch.sign(G[row_idx, col_idx]).unsqueeze(1).float()  # [num_cell_snv_pairs, 1] in {-1,1}
-
-        # conditional embedding
-        e_cond = self.condition_embedding(z_gather, e_gather)
-
-        # attention logits
-        attn_inp = torch.cat([z_gather, e_cond], dim=1)     # [num_cell_snv_pairs, latent_dim+snv_emb_dim]
-        logits = self.attn_mlp(attn_inp).squeeze(-1)        # [num_cell_snv_pairs]
-
-        # Independent sigmoid gates do not compete within a cell.
-        attention_weights = torch.sigmoid(logits).unsqueeze(1)
-        weighted_contribution = (e_cond * signs) * attention_weights
-        emb_dim = self.snv_emb_dim
-        weighted_emb = torch.zeros(batch_size, emb_dim, device=device)
-        weighted_emb.index_add_(0, row_idx, weighted_contribution)
-
-        # A bias-free projection makes fully closed gates an exact no-op.
-        delta_latent = self.snv_proj(weighted_emb)  # [batch_size, latent_dim]
-        z_pert = z + delta_latent                   # [batch_size, latent_dim]
-
-        decoder_inp = torch.cat([z_pert, batch_embedding], dim=1)
-        mu = torch.exp(torch.clamp(self.decoder(decoder_inp), max=20.0))        # [batch_size, genes]
-        theta = F.softplus(self.raw_theta) + 1e-5   # [genes]
-        if return_delta:
-            if return_pair_energy:
-                pair_energy = (
-                    self.snv_proj(weighted_contribution).square().sum() / batch_size
-                )
-                return mu, theta, delta_latent, pair_energy
-            return mu, theta, delta_latent
-        return mu, theta
+        pair_chunk: int = DEFAULT_PAIR_CHUNK,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Decode basal latent + SNV perturbation into gene expression means."""
+        batch_long = batch_indices.to(device=z.device, dtype=torch.long)
+        z_basal = self.batch_basal_latent[batch_long]
+        delta_latent = self.compute_delta_latent(G, batch_long, pair_chunk=pair_chunk)
+        return self.decode_latent(z_basal + delta_latent, batch_long)
 
     @torch.no_grad()
-    def decode_sparse(self, z, G, batch_indices, pair_chunk: int = DEFAULT_PAIR_CHUNK):
-        device = z.device
-        batch_size, n_snvs = G.shape
-        batch_embedding = self.batch_emb(
-            batch_indices.to(device=device, dtype=torch.long)
-        )
-        nonzero_pairs = (G != 0).nonzero(as_tuple=False)  # [num_pairs, 2]
-        if nonzero_pairs.numel() == 0:
-            decoder_inp = torch.cat([z, batch_embedding], dim=1)
-            mu = torch.exp(torch.clamp(self.decoder(decoder_inp), max=20.0))
-            theta = F.softplus(self.raw_theta) + 1e-5
-            return mu, theta
+    def decode_counterfactual_flip(
+        self,
+        z: torch.Tensor,
+        allele_signs: torch.Tensor,
+        snv_idx: int,
+        batch_indices: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Decode single-cell counterfactual flip around observed RNA latent ``z``.
 
-        snv_embedding_matrix = self.snv_embedding.weight.to(device)  # [n_snvs, emb]
-        emb_dim = snv_embedding_matrix.shape[1]
+        Under the additive latent structural model ``z = u + delta_z(G)``, abducting
+        the non-genetic single-cell background ``u = z - delta_z(G)`` and flipping
+        only locus ``snv_idx`` (``+1 <-> -1``) yields ``z_ref = z`` and
+        ``z_alt = z - 2 * sign(g) * (W e_j)`` while holding ``u``, batch, and all
+        other loci fixed.
+        """
+        shift_vec = self.snv_proj(self.snv_embedding.weight[snv_idx].to(z.device))
+        signs = torch.sign(allele_signs.to(device=z.device, dtype=z.dtype)).unsqueeze(1)
+        z_alt = z - 2.0 * signs * shift_vec.unsqueeze(0)
+        mu_ref, _ = self.decode_latent(z, batch_indices)
+        mu_alt, _ = self.decode_latent(z_alt, batch_indices)
+        return mu_ref, mu_alt
 
-        num_pairs = nonzero_pairs.shape[0]
-
-        weighted_embedding = torch.zeros(batch_size, emb_dim, device=device)
-
-        for start_pair, end_pair in chunk_iter(num_pairs, pair_chunk):
-            pair_slice = nonzero_pairs[start_pair:end_pair]
-            cell_idx_slice = pair_slice[:, 0]
-            snv_idx_slice = pair_slice[:, 1]
-            z_slice = z[cell_idx_slice]  # [pair_slice.shape[0], latent]
-            snv_emb_slice = snv_embedding_matrix[snv_idx_slice]  # [pair_slice.shape[0], emb]
-
-            cond_emb = self.condition_embedding(z_slice, snv_emb_slice)
-
-            attn_inp = torch.cat([z_slice, cond_emb], dim=1)
-            logits_slice = self.attn_mlp(attn_inp).squeeze(-1)  # [pair_slice.shape[0]]
-            signs = torch.sign(G[cell_idx_slice, snv_idx_slice]).float().unsqueeze(1)  # [pair_slice.shape[0], 1]
-            signed_cond_emb = cond_emb * signs  # [pair_slice.shape[0], emb]
-
-            attention_weights = torch.sigmoid(logits_slice).unsqueeze(1)
-            weighted_embedding.index_add_(
-                0,
-                cell_idx_slice,
-                signed_cond_emb * attention_weights,
-            )
-
-        # A bias-free projection makes fully closed gates an exact no-op.
-        delta_latent = self.snv_proj(weighted_embedding)  # [batch_size, latent]
-        z_pert = z + delta_latent
-        decoder_inp = torch.cat([z_pert, batch_embedding], dim=1)
-        mu = torch.exp(torch.clamp(self.decoder(decoder_inp), max=20.0))  # [batch_size, genes]
-        theta = F.softplus(self.raw_theta) + 1e-5
-        return mu, theta
-
-    # forward / loss
     def forward(
         self,
-        expression_tensor: torch.Tensor,
-        snv_tensor: torch.Tensor,
-        batch_indices: torch.Tensor,
-        use_mean_latent: bool = False,
-        rank_negative_snv_tensor: Optional[torch.Tensor] = None,
-        delta_ratio_cap: Optional[float] = DEFAULT_DELTA_RATIO_CAP,
-        delta_ratio_lambda: float = DEFAULT_DELTA_RATIO_LAMBDA,
-        pair_l2_lambda: float = 0.0,
-    ) -> Tuple[torch.Tensor, ...]:
-        latent_mean, latent_log_var = self.encode(expression_tensor)
-
-        # Rank pairs share one posterior mean while the main reconstruction stays stochastic.
-        if rank_negative_snv_tensor is not None:
-            positive_mean, positive_dispersion = self._decode_train_sparse(
-                latent_mean, snv_tensor, batch_indices
-            )
-            negative_mean, negative_dispersion = self._decode_train_sparse(
-                latent_mean, rank_negative_snv_tensor, batch_indices
-            )
-            positive_loss = self.compute_loss(
-                expression_tensor,
-                positive_mean,
-                positive_dispersion,
-                latent_mean,
-                latent_log_var,
-            )
-            negative_loss = self.compute_loss(
-                expression_tensor,
-                negative_mean,
-                negative_dispersion,
-                latent_mean,
-                latent_log_var,
-            )
-            return positive_loss.unsqueeze(0), negative_loss.unsqueeze(0)
-
-        latent_sample = (
-            latent_mean
-            if use_mean_latent
-            else self.reparameterize(latent_mean, latent_log_var)
+        z_target: torch.Tensor,
+        bag_indices: torch.Tensor,
+        bag_offsets: torch.Tensor,
+        bag_weights: torch.Tensor,
+        snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        pred_delta = self.compute_delta_latent_from_bag(
+            bag_indices, bag_offsets, bag_weights
         )
-        decoded = self._decode_train_sparse(
-            latent_sample,
-            snv_tensor,
-            batch_indices,
-            return_delta=True,
-            return_pair_energy=pair_l2_lambda > 0.0,
-        )
-        reconstruction_mean, dispersion, delta_latent = decoded[:3]
-
-        loss = self.compute_loss(
-            expression_tensor,
-            reconstruction_mean,
-            dispersion,
-            latent_mean,
-            latent_log_var,
-        )
-        if pair_l2_lambda > 0.0:
-            loss = loss + pair_l2_lambda * decoded[3]
-        delta_norm = torch.norm(delta_latent, p=2, dim=1)
-        z_norm = torch.norm(latent_sample, p=2, dim=1)
-        delta_ratio = delta_norm / (z_norm + 1e-8)
-        delta_ratio_penalty = torch.zeros((), device=delta_latent.device)
-        delta_ratio_over_cap = torch.zeros((), device=delta_latent.device)
-        if delta_ratio_cap is not None:
-            penalty_ratio = delta_norm / (z_norm.detach() + 1e-8)
-            delta_ratio_over_cap = (penalty_ratio > delta_ratio_cap).float().mean()
-            if delta_ratio_lambda > 0.0:
-                excess_ratio = F.relu(penalty_ratio - delta_ratio_cap)
-                delta_ratio_penalty = delta_ratio_lambda * excess_ratio.pow(2).mean()
-                loss = loss + delta_ratio_penalty
-        monitor_metrics = torch.stack(
-            [
-                delta_norm.mean(),
-                z_norm.mean(),
-                delta_ratio.mean(),
-                delta_ratio_penalty,
-                delta_ratio_over_cap,
-            ],
-            dim=0,
-        )
-        return loss.unsqueeze(0), reconstruction_mean, latent_mean, monitor_metrics
-
-    def compute_loss(
-        self,
-        expression_tensor: torch.Tensor,
-        reconstruction_mean: torch.Tensor,
-        dispersion: torch.Tensor,
-        latent_mean: torch.Tensor,
-        latent_log_var: torch.Tensor,
-    ) -> torch.Tensor:
-        #VAE loss
-        eps = 1e-5
-
-        # clamps for stability
-        counts = torch.clamp(expression_tensor, min=0.0, max=1e6)
-        mean_counts = torch.clamp(reconstruction_mean, min=eps, max=1e6)
-        theta = torch.clamp(
-            dispersion.unsqueeze(0), min=eps, max=1e6
-        )  # [1, G] for broadcast
-
-        # NB per cell, sum over genes
-        log_gamma_term = (
-            torch.lgamma(theta + counts)
-            - torch.lgamma(theta)
-            - torch.lgamma(counts + 1.0)
-        )
-        log_dispersion_ratio = torch.log(theta) - torch.log(
-            theta + mean_counts
-        )
-        log_mean_ratio = torch.log(mean_counts) - torch.log(theta + mean_counts)
-        log_nb = (
-            log_gamma_term
-            + theta * log_dispersion_ratio
-            + counts * log_mean_ratio
-        ).sum(dim=1)  # [B]
-        nb_nll = -log_nb.mean()
-
-        # KL
-        free_bits = 0.5
-        kl_per_dim = 0.5 * (
-            latent_mean.pow(2) + latent_log_var.exp() - latent_log_var - 1.0
-        )
-        kl = torch.clamp(kl_per_dim, min=free_bits).sum(dim=1).mean()
-        return nb_nll + kl
+        mse_loss = (pred_delta - z_target).pow(2).sum(dim=1).mean()
+        reg_loss = z_target.new_zeros(())
+        if snv_l2_lambda > 0.0:
+            projected = self.snv_proj(self.snv_embedding.weight)
+            reg_loss = snv_l2_lambda * projected.pow(2).sum()
+        total_loss = mse_loss + reg_loss
+        return total_loss, mse_loss, reg_loss, pred_delta
 
 
-# Training
-def _make_derangement(indices: torch.Tensor) -> Optional[torch.Tensor]:
-    num_items = int(indices.numel())
-    if num_items < 2:
-        return None
-    if num_items == 2:
-        return indices.flip(0)
-
-    for _ in range(16):
-        shuffled = indices[torch.randperm(num_items, device=indices.device)]
-        if not torch.any(shuffled == indices):
-            return shuffled
-
-    shift = int(torch.randint(1, num_items, (1,), device=indices.device).item())
-    return torch.roll(indices, shifts=shift, dims=0)
-
-
-def _build_same_batch_derangement(batch_indices: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    batch_size = int(batch_indices.shape[0])
-    permutation = torch.arange(batch_size, device=batch_indices.device)
-    valid_mask = torch.zeros(batch_size, dtype=torch.bool, device=batch_indices.device)
-
-    for batch_value in torch.unique(batch_indices):
-        group_indices = torch.nonzero(batch_indices == batch_value, as_tuple=False).squeeze(1)
-        if group_indices.numel() < 2:
-            continue
-        group_perm = _make_derangement(group_indices)
-        if group_perm is None:
-            continue
-        permutation[group_indices] = group_perm
-        valid_mask[group_indices] = True
-
-    return permutation, valid_mask
+def _csr_slice_to_bag(
+    g_csr: sparse.csr_matrix,
+    indices: np.ndarray,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    sub = g_csr[indices]
+    return (
+        torch.from_numpy(sub.indices.astype(np.int64)).to(device, non_blocking=True),
+        torch.from_numpy(sub.indptr[:-1].astype(np.int64)).to(device, non_blocking=True),
+        torch.from_numpy(sub.data.astype(np.float32)).to(device, non_blocking=True),
+    )
 
 
 def train_snv_perturbation_model(
-    model: SNVPerturbationModel,
-    dataloader,
-    num_epochs: int = 500,
-    lr: float = 1e-3,
-    weight_decay: float = 1e-5,
+    model: nn.Module,
+    rna_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
+    snv_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
+    batch_labels: torch.Tensor,
+    num_epochs: int = 100,
+    batch_size: int = 256,
+    lr: float = 2e-3,
     device: Optional[torch.device] = None,
-    clip_grad: float = 1.0,
-    trainable_params: Optional[Iterable[nn.Parameter]] = None,
+    clip_grad: float = 5.0,
+    snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
+    val_fraction: float = DEFAULT_VAL_FRACTION,
+    early_stop_patience: int = DEFAULT_EARLY_STOP_PATIENCE,
     world_size: int = 1,
     rank: int = 0,
-    sampler: Optional[torch.utils.data.Sampler] = None,
     use_distributed: bool = False,
-    rank_lambda_max: float = RANK_LAMBDA_MAX,
-    rank_margin_max: float = RANK_MARGIN_MAX,
-    decoder_lr: float = DEFAULT_DECODER_LR,
-    decoder_l2_sp_lambda: float = DEFAULT_DECODER_L2_SP_LAMBDA,
-    delta_ratio_cap: float = DEFAULT_DELTA_RATIO_CAP,
-    delta_ratio_lambda: float = DEFAULT_DELTA_RATIO_LAMBDA,
-    pair_l2_lambda: float = DEFAULT_PAIR_L2_LAMBDA,
-):
+) -> nn.Module:
+    """Train the basal-latent decoupled SNV model with per-SNV ridge and validation early stopping."""
     if device is None:
         device = get_device()
 
-    enable_rank_loss = RANK_LOSS_ENABLED and rank_lambda_max > 0.0
-    rank_warmup_epochs = RANK_WARMUP_EPOCHS
-    rank_min_diff_snv = RANK_MIN_DIFF_SNV
-    rank_start_epoch = RANK_START_EPOCH
-
-    model = model.to(device)
     target_model = model.module if isinstance(model, DistributedDataParallel) else model
-    selected_parameters = list(
-        trainable_params if trainable_params is not None else model.parameters()
-    )
-    selected_parameters = [parameter for parameter in selected_parameters if parameter.requires_grad]
-    decoder_parameter_ids = {id(parameter) for parameter in target_model.decoder.parameters()}
-    decoder_parameters = [
-        parameter for parameter in selected_parameters if id(parameter) in decoder_parameter_ids
-    ]
-    other_parameters = [
-        parameter for parameter in selected_parameters if id(parameter) not in decoder_parameter_ids
-    ]
-    optimizer_groups = []
-    if other_parameters:
-        optimizer_groups.append({"params": other_parameters, "lr": lr})
-    if decoder_parameters:
-        optimizer_groups.append({"params": decoder_parameters, "lr": decoder_lr})
-    opt = torch.optim.Adam(optimizer_groups, lr=lr, weight_decay=weight_decay)
-
-    decoder_l2_sp_pairs = []
-    if decoder_l2_sp_lambda > 0.0:
-        # Allocate reference tensors only while the anchoring loss is enabled.
-        copied_keys = set(getattr(target_model, "_backbone_copied_keys", ()))
-        trainable_decoder_tensor_count = sum(
-            1 for parameter in target_model.decoder.parameters() if parameter.requires_grad
-        )
-        decoder_l2_sp_pairs = [
-            (parameter, parameter.detach().clone())
-            for name, parameter in target_model.named_parameters()
-            if (
-                parameter.requires_grad
-                and name.startswith("decoder.")
-                and name in copied_keys
-            )
-        ]
-        if not decoder_l2_sp_pairs:
-            log(
-                "[WARN] Decoder L2-SP requested, but no trainable decoder parameters "
-                "were copied from the pretrained backbone; L2-SP is disabled."
-            )
-        elif len(decoder_l2_sp_pairs) < trainable_decoder_tensor_count:
-            log(
-                "[WARN] Decoder L2-SP anchors only %d/%d trainable decoder tensors; "
-                "uncopied tensors use the lower decoder learning rate without anchoring.",
-                len(decoder_l2_sp_pairs),
-                trainable_decoder_tensor_count,
-            )
     is_rank0 = (not use_distributed) or rank == 0
+
+    batch_array = batch_labels.detach().cpu().numpy().astype(np.int64)
+    n_cells = len(batch_array)
+    rng_seed_tensor = torch.randint(0, 2**31 - 1, (2,), device=device, dtype=torch.int64)
+    if use_distributed:
+        dist.broadcast(rng_seed_tensor, src=0)
+    split_seed, shuffle_seed = (
+        int(rng_seed_tensor[0].item()),
+        int(rng_seed_tensor[1].item()),
+    )
+    train_idx, val_idx = _stratified_train_val_split(
+        batch_array, val_fraction=val_fraction, seed=split_seed
+    )
+
+    # Precompute frozen RNA encoder posterior means once.
+    target_model.eval()
+    z_obs = _encode_latent_representation(
+        model=target_model,
+        rna_matrix=rna_matrix,
+        device=device,
+        batch_size=max(256, batch_size),
+    ).numpy()
+
+    # Estimate per-batch basal latent means strictly on training cells.
+    basal_means = np.zeros((target_model.n_batches, target_model.latent_dim), dtype=np.float32)
+    global_mean = z_obs[train_idx].mean(axis=0).astype(np.float32)
+    for batch_id in range(target_model.n_batches):
+        mask = batch_array[train_idx] == batch_id
+        basal_means[batch_id] = (
+            z_obs[train_idx[mask]].mean(axis=0).astype(np.float32)
+            if np.any(mask)
+            else global_mean
+        )
+    target_model.batch_basal_latent.copy_(torch.from_numpy(basal_means).to(device))
+
+    # Estimate per-batch covered allele fractions strictly on training cells.
+    g_csr = _to_csr_matrix(snv_matrix)
+    p_mat = _estimate_batch_alt_fractions(
+        g_csr, batch_array, train_idx, target_model.n_batches
+    )
+    target_model.batch_alt_fraction.copy_(torch.from_numpy(p_mat).to(device))
+    g_centered = _build_centered_snv_csr(g_csr, batch_array, p_mat)
+
+    z_basal = basal_means[batch_array]
+    z_target_gpu = torch.from_numpy((z_obs - z_basal).astype(np.float32)).to(device)
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.0)
+
     if is_rank0:
         log(
-            "[INFO] Optimizer learning rates: non-decoder=%.6g, decoder=%.6g; "
-            "decoder L2-SP lambda=%.6g (%d anchored tensors); "
-            "delta-ratio cap=%.6g, lambda=%.6g; pair-L2 lambda=%.6g.",
+            "[INFO] Basal-latent training: cells=%d (train=%d, val=%d), batch_size=%d, "
+            "lr=%.6g, snv_l2_lambda=%.6g, patience=%d.",
+            n_cells,
+            len(train_idx),
+            len(val_idx),
+            batch_size,
             lr,
-            decoder_lr,
-            decoder_l2_sp_lambda,
-            len(decoder_l2_sp_pairs),
-            delta_ratio_cap,
-            delta_ratio_lambda,
-            pair_l2_lambda,
+            snv_l2_lambda,
+            early_stop_patience,
         )
-    # sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
-    #     opt, mode='min', factor=0.5, patience=10, min_lr=1e-6, verbose=True
-    # )
-    warmup_epochs = 10
-    sched = warmup_cosine_lr(
-        opt,
-        warmup_epochs=warmup_epochs,
-        total_epochs=num_epochs,
-        base_lr=lr,
-        eta_min=1e-8,
-    )
 
-    encoder_modules = (
-        target_model.encoder,
-        target_model.encoder_mu,
-        target_model.encoder_log_var,
-    )
-    encoder_is_frozen = all(
-        not parameter.requires_grad
-        for encoder_module in encoder_modules
-        for parameter in encoder_module.parameters()
-    )
-    if encoder_is_frozen and is_rank0:
-        log("[INFO] Frozen RNA encoder will remain in eval mode during SNV training.")
+    has_val = val_idx.size > 0
+    val_local_idx = val_idx[rank::world_size] if (use_distributed and has_val) else val_idx
+    val_chunk_size = max(1024, batch_size)
 
+    def eval_val_mse() -> float:
+        target_model.eval()
+        sq_sum = torch.zeros((), device=device, dtype=torch.float64)
+        count = torch.zeros((), device=device, dtype=torch.float64)
+        with torch.no_grad():
+            for start in range(0, len(val_local_idx), val_chunk_size):
+                sl = val_local_idx[start : start + val_chunk_size]
+                bi, bo, bw = _csr_slice_to_bag(g_centered, sl, device)
+                pred = target_model.compute_delta_latent_from_bag(bi, bo, bw)
+                sq_sum += (pred - z_target_gpu[sl]).pow(2).sum().to(torch.float64)
+                count += float(len(sl))
+        if use_distributed:
+            dist.all_reduce(sq_sum, op=dist.ReduceOp.SUM)
+            dist.all_reduce(count, op=dist.ReduceOp.SUM)
+        return float((sq_sum / count.clamp_min(1.0)).item())
+
+    best_val = float("inf")
+    best_state = {
+        k: v.detach().cpu().clone() for k, v in target_model.state_dict().items()
+    }
+    best_epoch = 0
+    bad_epochs = 0
+
+    rng = np.random.default_rng(shuffle_seed)
     for epoch in range(1, num_epochs + 1):
-        if use_distributed and sampler is not None:
-            sampler.set_epoch(epoch)
         model.train()
-        if encoder_is_frozen:
-            for encoder_module in encoder_modules:
-                encoder_module.eval()
-        epoch_totals = torch.zeros(9, device=device, dtype=torch.float64)
-        n_train_samples = 0
-        for expression_batch, snv_batch, batch_indices in dataloader:
-            expression_batch = expression_batch.to(device).float()
-            snv_batch = snv_batch.to(device).float()
-            batch_indices = batch_indices.to(device).long()
-            loss, _reconstruction_mean, _latent_mean, monitor_metrics = model(
-                expression_batch,
-                snv_batch,
-                batch_indices,
-                delta_ratio_cap=delta_ratio_cap,
-                delta_ratio_lambda=delta_ratio_lambda,
-                pair_l2_lambda=pair_l2_lambda,
+        perm = train_idx[rng.permutation(len(train_idx))]
+        if use_distributed:
+            # Keep equal step counts across ranks for DDP synchronization.
+            usable = (len(perm) // world_size) * world_size
+            perm = perm[:usable][rank::world_size]
+
+        epoch_totals = torch.zeros(4, device=device, dtype=torch.float64)
+        n_seen = 0
+        for start in range(0, len(perm), batch_size):
+            sl = perm[start : start + batch_size]
+            bi, bo, bw = _csr_slice_to_bag(g_centered, sl, device)
+            zt = z_target_gpu[sl]
+
+            loss, mse_loss, reg_loss, pred_delta = model(
+                zt, bi, bo, bw, snv_l2_lambda=snv_l2_lambda
             )
-            rank_loss_scaled = torch.zeros((), device=device)
-            rank_valid_count = torch.zeros((), device=device)
-
-            if enable_rank_loss and epoch >= rank_start_epoch:
-                rank_epoch = epoch - rank_start_epoch + 1
-                rank_progress = min(1.0, rank_epoch / max(1, rank_warmup_epochs))
-                rank_lambda = rank_lambda_max * rank_progress
-                rank_margin = rank_margin_max * rank_progress
-
-                permutation, valid_rank_mask = _build_same_batch_derangement(batch_indices)
-                if rank_min_diff_snv > 0 and valid_rank_mask.any():
-                    diff_counts = (snv_batch != snv_batch[permutation]).sum(dim=1)
-                    valid_rank_mask = valid_rank_mask & (diff_counts >= rank_min_diff_snv)
-
-                if valid_rank_mask.any():
-                    expression_rank = expression_batch[valid_rank_mask]
-                    batch_rank = batch_indices[valid_rank_mask]
-                    snv_pos_rank = snv_batch[valid_rank_mask]
-                    snv_neg_rank = snv_batch[permutation[valid_rank_mask]]
-                    rank_weight = torch.ones((), device=device)
-                    rank_valid_count = valid_rank_mask.sum().float()
-                else:
-                    expression_rank = expression_batch[:1]
-                    batch_rank = batch_indices[:1]
-                    snv_pos_rank = snv_batch[:1]
-                    snv_neg_rank = snv_batch[:1]
-                    rank_weight = torch.zeros((), device=device)
-
-                pos_loss_rank, neg_loss_rank = model(
-                    expression_rank,
-                    snv_pos_rank,
-                    batch_rank,
-                    rank_negative_snv_tensor=snv_neg_rank,
-                )
-
-                rank_term = F.relu(
-                    rank_margin + pos_loss_rank.squeeze(0) - neg_loss_rank.squeeze(0)
-                )
-                rank_loss_scaled = rank_weight * (rank_lambda * rank_term)
-                loss = loss + rank_loss_scaled.reshape(1)
-
-            decoder_l2_sp_scaled = torch.zeros((), device=device)
-            if decoder_l2_sp_lambda > 0.0 and decoder_l2_sp_pairs:
-                decoder_l2_sp_penalty = torch.stack(
-                    [
-                        (parameter - reference).pow(2).sum()
-                        for parameter, reference in decoder_l2_sp_pairs
-                    ]
-                ).sum()
-                decoder_l2_sp_scaled = (
-                    0.5 * decoder_l2_sp_lambda * decoder_l2_sp_penalty
-                )
-                loss = loss + decoder_l2_sp_scaled.reshape(1)
-
-            opt.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             if clip_grad is not None:
-                clip_params = [
-                    parameter
-                    for param_group in opt.param_groups
-                    for parameter in param_group["params"]
-                    if parameter.grad is not None
-                ]
-                if clip_params:
-                    nn.utils.clip_grad_norm_(clip_params, max_norm=clip_grad)
-            opt.step()
+                nn.utils.clip_grad_norm_(trainable_params, max_norm=clip_grad)
+            optimizer.step()
 
-            loss_sum = loss.detach() * expression_batch.size(0)
-            if use_distributed:
-                dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
+            bs_cur = len(sl)
+            delta_norm_mean = torch.linalg.vector_norm(pred_delta.detach(), ord=2, dim=1).mean()
+            epoch_totals[0] += float(loss.detach()) * bs_cur
+            epoch_totals[1] += float(mse_loss.detach()) * bs_cur
+            epoch_totals[2] += float(reg_loss.detach()) * bs_cur
+            epoch_totals[3] += float(delta_norm_mean) * bs_cur
+            n_seen += bs_cur
 
-            rank_loss_sum = rank_loss_scaled.detach() * expression_batch.size(0)
-            if use_distributed:
-                dist.all_reduce(rank_loss_sum, op=dist.ReduceOp.SUM)
-                dist.all_reduce(rank_valid_count, op=dist.ReduceOp.SUM)
+        count_tensor = torch.tensor(float(n_seen), device=device, dtype=torch.float64)
+        if use_distributed:
+            dist.all_reduce(epoch_totals, op=dist.ReduceOp.SUM)
+            dist.all_reduce(count_tensor, op=dist.ReduceOp.SUM)
+        denom = max(1.0, float(count_tensor.item()))
+        avg_loss = float(epoch_totals[0].item() / denom)
+        avg_mse = float(epoch_totals[1].item() / denom)
+        avg_reg = float(epoch_totals[2].item() / denom)
+        avg_delta = float(epoch_totals[3].item() / denom)
 
-            decoder_l2_sp_sum = decoder_l2_sp_scaled.detach() * expression_batch.size(0)
-            if use_distributed:
-                dist.all_reduce(decoder_l2_sp_sum, op=dist.ReduceOp.SUM)
+        if has_val:
+            val_mse = eval_val_mse()
+            improved = val_mse < best_val - 1e-4
+            if improved:
+                best_val = val_mse
+                best_state = {
+                    k: v.detach().cpu().clone()
+                    for k, v in target_model.state_dict().items()
+                }
+                best_epoch = epoch
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
 
-            metrics_sum = monitor_metrics.detach() * expression_batch.size(0)
-            if use_distributed:
-                dist.all_reduce(metrics_sum, op=dist.ReduceOp.SUM)
-            epoch_totals.add_(torch.cat((
-                loss_sum.reshape(1),
-                rank_loss_sum.reshape(1),
-                rank_valid_count.detach().reshape(1),
-                decoder_l2_sp_sum.reshape(1),
-                metrics_sum,
-            )))
+            if is_rank0 and (epoch == 1 or epoch % 5 == 0 or improved or bad_epochs >= early_stop_patience):
+                log(
+                    f"Epoch {epoch:03d} | Loss: {avg_loss:.4f} | TrainMSE: {avg_mse:.4f} | "
+                    f"Reg: {avg_reg:.4f} | ValMSE: {val_mse:.4f} (best {best_val:.4f}@{best_epoch}) | "
+                    f"||ΔZ||: {avg_delta:.4f}"
+                )
+            if bad_epochs >= early_stop_patience:
+                if is_rank0:
+                    log(
+                        f"[INFO] Early stopping at epoch {epoch}; restoring best validation checkpoint from epoch {best_epoch} (ValMSE={best_val:.4f})."
+                    )
+                break
+        else:
+            best_epoch = epoch
+            best_state = {
+                k: v.detach().cpu().clone() for k, v in target_model.state_dict().items()
+            }
+            if is_rank0:
+                log(
+                    f"Epoch {epoch:03d} | Loss: {avg_loss:.4f} | TrainMSE: {avg_mse:.4f} | "
+                    f"Reg: {avg_reg:.4f} | ||ΔZ||: {avg_delta:.4f}"
+                )
 
-            n_train_samples += expression_batch.size(0) * (
-                world_size if use_distributed else 1
-            )
-
-        (
-            total_loss,
-            total_rank_loss,
-            total_rank_valid,
-            total_decoder_l2_sp,
-            total_delta_norm,
-            total_z_norm,
-            total_delta_ratio,
-            total_delta_ratio_penalty,
-            total_delta_ratio_over_cap,
-        ) = epoch_totals.cpu().tolist()
-        average_loss = total_loss / max(1, n_train_samples)
-        average_rank_loss = total_rank_loss / max(1, n_train_samples)
-        average_decoder_l2_sp = total_decoder_l2_sp / max(1, n_train_samples)
-        average_rank_valid_ratio = total_rank_valid / max(1, n_train_samples)
-        average_delta_norm = total_delta_norm / max(1, n_train_samples)
-        average_z_norm = total_z_norm / max(1, n_train_samples)
-        average_delta_ratio = total_delta_ratio / max(1, n_train_samples)
-        average_delta_ratio_penalty = (
-            total_delta_ratio_penalty / max(1, n_train_samples)
-        )
-        average_delta_ratio_over_cap = (
-            total_delta_ratio_over_cap / max(1, n_train_samples)
-        )
-        if is_rank0:
-            log(
-                "Epoch %03d | Loss: %.4f | Rank: %.6f | DecoderL2SP: %.6f | DeltaRatioPenalty: %.6f | OverCap: %.4f | RankValid: %.4f | ||ΔZ||: %.6f | ||Z||: %.6f | ΔZ/Z: %.6f",
-                epoch,
-                average_loss,
-                average_rank_loss,
-                average_decoder_l2_sp,
-                average_delta_ratio_penalty,
-                average_delta_ratio_over_cap,
-                average_rank_valid_ratio,
-                average_delta_norm,
-                average_z_norm,
-                average_delta_ratio,
-            )
-        sched.step()
-
+    target_model.load_state_dict(best_state, strict=True)
+    target_model.eval()
     return model
 
+
 def main_run(
-    adata_rna: AnnData,
-    adata_snv: AnnData,
-    ann_df: Optional[pd.DataFrame] = None,
+    adata_rna,
+    adata_snv,
+    ann_df,
     batch_size_train: int = 256,
-    num_epochs: int = 500,
+    num_epochs: int = 100,
     latent_dim: int = 128,
-    snv_emb_dim: int = 64,
+    snv_emb_dim: int = DEFAULT_SNV_EMB_DIM,
     batch_emb_dim: int = 16,
-    top_k_attention: int = 2000,
+    top_k_attention: int = 5000,
     attn_batch: int = 256,
     score_attn_batch: Optional[int] = None,
     score_cell_batch: Optional[int] = None,
@@ -967,14 +786,9 @@ def main_run(
     rna_batch_key: str = "batch",
     snv_batch_key: str = "sample",
     cluster_resolution: float = RESOLUTION,
-    rank_lambda_max: float = RANK_LAMBDA_MAX,
-    rank_margin_max: float = RANK_MARGIN_MAX,
-    decoder_lr: float = DEFAULT_DECODER_LR,
-    decoder_l2_sp_lambda: float = DEFAULT_DECODER_L2_SP_LAMBDA,
-    delta_ratio_cap: float = DEFAULT_DELTA_RATIO_CAP,
-    delta_ratio_lambda: float = DEFAULT_DELTA_RATIO_LAMBDA,
-    pair_l2_lambda: float = DEFAULT_PAIR_L2_LAMBDA,
+    snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
 ):
+    del freeze_encoder  # RNA backbone is always frozen in basal-latent decoupling.
     os.makedirs(result_folder, exist_ok=True)
     if backbone_ckpt is None:
         candidate_backbone = os.path.join(result_folder, "rna_backbone_pretrained.pt")
@@ -998,13 +812,10 @@ def main_run(
         )
         log(f"[INFO] Device: {device}")
         log(f"[INFO] Latent-contribution Top SNV number: {top_k_attention}")
-        log(f"[INFO] Number epochs: {num_epochs}")
-        log("[INFO] SNV gating: independent sigmoid; bias-free projection")
-        log(f"[INFO] Decoder learning rate: {decoder_lr}")
-        log(f"[INFO] Decoder L2-SP lambda: {decoder_l2_sp_lambda}")
-        log(f"[INFO] Delta-ratio soft cap: {delta_ratio_cap}")
-        log(f"[INFO] Delta-ratio penalty lambda: {delta_ratio_lambda}")
-        log(f"[INFO] Per-pair L2 penalty lambda: {pair_l2_lambda}")
+        log(f"[INFO] Max epochs: {num_epochs}")
+        log("[INFO] Formulation: basal-latent decoupling + per-batch covered-centered alleles")
+        log(f"[INFO] SNV embedding dim: {snv_emb_dim}")
+        log(f"[INFO] Per-SNV L2 ridge lambda: {snv_l2_lambda}")
         log("=" * 50)
 
     if model_ckpt is None:
@@ -1020,7 +831,6 @@ def main_run(
             result_folder, "cell_cluster_marker_genes_top10.csv"
         )
 
-    # Evaluation uses the checkpoint's own feature contract, not a separate backbone.
     batch_categories = None
     if checkpoint is not None:
         saved_metadata = checkpoint["metadata"]
@@ -1032,7 +842,9 @@ def main_run(
         if gene_list_path is not None:
             supplied_genes = np.load(gene_list_path, allow_pickle=False).tolist()
             if supplied_genes != saved_metadata["gene_names"]:
-                raise ValueError("Provided gene list does not match the SNV checkpoint gene order.")
+                raise ValueError(
+                    "Provided gene list does not match the SNV checkpoint gene order."
+                )
         adata_rna = align_adata_rna_with_genes(adata_rna, saved_metadata["gene_names"])
         batch_categories = saved_metadata["batch_categories"]
     else:
@@ -1058,8 +870,6 @@ def main_run(
             snv_batch_key,
         )
 
-
-    # Prepare tensors
     (
         X_tensor,
         G_tensor,
@@ -1070,17 +880,23 @@ def main_run(
         adata_snv,
         n_batches,
     ) = tensors_from_anndata(
-        adata_rna, adata_snv, batch_key=rna_batch_key, dense=False,
+        adata_rna,
+        adata_snv,
+        batch_key=rna_batch_key,
+        dense=False,
         batch_categories=batch_categories,
     )
     if batch_categories is None:
         if rna_batch_key in adata_rna.obs:
             batch_series = adata_rna.obs[rna_batch_key]
             if batch_series.isna().any():
-                raise ValueError(f"RNA batch column {rna_batch_key!r} contains missing labels.")
+                raise ValueError(
+                    f"RNA batch column {rna_batch_key!r} contains missing labels."
+                )
             batch_categories = [str(value) for value in batch_series.cat.categories]
         else:
             batch_categories = []
+
     model_config = {
         "n_genes": len(gene_names),
         "n_snvs": len(snv_names),
@@ -1089,47 +905,23 @@ def main_run(
         "n_batches": n_batches,
         "batch_emb_dim": batch_emb_dim,
     }
-    if not np.isfinite(pair_l2_lambda) or pair_l2_lambda < 0.0:
-        raise ValueError("pair_l2_lambda must be finite and greater than or equal to 0.")
+    if not np.isfinite(snv_l2_lambda) or snv_l2_lambda < 0.0:
+        raise ValueError("snv_l2_lambda must be finite and greater than or equal to 0.")
+
     checkpoint_metadata = make_checkpoint_metadata(
         gene_names, snv_names, rna_batch_key, batch_categories, model_config
     )
     if checkpoint is not None:
         validate_checkpoint_metadata(checkpoint["metadata"], checkpoint_metadata)
-        log("[INFO] Checkpoint gene/SNV identities, feature order, batch mapping and model configuration verified.")
-
-    # Build DataLoader
-    if isinstance(X_tensor, torch.Tensor) and isinstance(G_tensor, torch.Tensor):
-        dataset = torch.utils.data.TensorDataset(X_tensor, G_tensor, B_tensor)
-        collate_fn = None
-    else:
-        dataset = LazyAnndataDataset(B_tensor.shape[0])
-        collate_fn = make_lazy_collate_fn(X_tensor, G_tensor, B_tensor)
-    sampler = None
-    shuffle = True
-    if use_distributed and world_size > 1:
-        sampler = torch.utils.data.distributed.DistributedSampler(
-            dataset, num_replicas=world_size, rank=rank, shuffle=True
+        log(
+            "[INFO] Checkpoint gene/SNV identities, feature order, batch mapping and model configuration verified."
         )
-        shuffle = False
-    dataloader = torch.utils.data.DataLoader(
-        dataset,
-        batch_size=batch_size_train,
-        shuffle=shuffle,
-        drop_last=False,
-        sampler=sampler,
-        collate_fn=collate_fn,
-    )
 
-    # Build model
     model = SNVPerturbationModel(**model_config)
-
-    # Optionally load a pre-trained backbone and freeze
-    trainables = None
     if backbone_ckpt is not None and not eval_only:
         model = safe_load_backbone_into_snv_model(model, backbone_ckpt, device=device)
-        if freeze_encoder:
-            trainables = freeze_encoder_only(model)
+        _load_backbone_batch_embedding(model, backbone_ckpt, device=device)
+    _freeze_rna_backbone(model)
 
     model = model.to(device)
     if is_rank0:
@@ -1157,31 +949,24 @@ def main_run(
     else:
         model = train_snv_perturbation_model(
             model,
-            dataloader,
+            rna_matrix=X_tensor,
+            snv_matrix=G_tensor,
+            batch_labels=B_tensor,
             num_epochs=num_epochs,
-            lr=1e-3,
+            batch_size=batch_size_train,
+            lr=2e-3,
             device=device,
-            weight_decay=1e-5,
             clip_grad=5.0,
-            trainable_params=trainables,
+            snv_l2_lambda=snv_l2_lambda,
             world_size=world_size,
             rank=rank,
-            sampler=sampler,
             use_distributed=use_distributed,
-            rank_lambda_max=rank_lambda_max,
-            rank_margin_max=rank_margin_max,
-            decoder_lr=decoder_lr,
-            decoder_l2_sp_lambda=decoder_l2_sp_lambda,
-            delta_ratio_cap=delta_ratio_cap,
-            delta_ratio_lambda=delta_ratio_lambda,
-            pair_l2_lambda=pair_l2_lambda,
         )
 
         if dist.is_initialized():
             dist.barrier()
 
         if is_rank0:
-            # checkpoint
             ckpt_dir = os.path.dirname(model_ckpt)
             if ckpt_dir:
                 os.makedirs(ckpt_dir, exist_ok=True)
@@ -1231,13 +1016,11 @@ def main_run(
         )
         top_snv_names = top_snv_df["SNV"].tolist()
 
-    # all ranks
     if dist.is_available() and dist.is_initialized():
         obj = [top_snv_names]
         dist.broadcast_object_list(obj, src=0)
         top_snv_names = obj[0] or []
 
-    top_snv_indices = []
     if not top_snv_names:
         log(
             "[WARN] No SNVs passed the latent-contribution prefilter; "
@@ -1265,7 +1048,6 @@ def main_run(
             per_cell_snv_scores.to_csv(per_cell_scores_path, index=False)
         log(f"[INFO] Saved per-cell SNV perturbation scores to {per_cell_scores_path}")
 
-    # scoring
     log("[INFO] Score selected SNVs counterfactually (sparse)")
 
     if is_rank0:
@@ -1283,7 +1065,6 @@ def main_run(
             .numpy()
         )
 
-    # Clustering
     if dist.is_available() and dist.is_initialized():
         rank = dist.get_rank()
         world_size = dist.get_world_size()
@@ -1301,22 +1082,16 @@ def main_run(
             resolution=cluster_resolution,
         )
 
-
-    # Broadcast the per-cell cluster labels to all ranks to keep score_by_celltype in sync
     if dist.is_available() and dist.is_initialized():
-        # Ensure same cell order across ranks
         if rank == 0:
             labels = adata_rna.obs[celltype_key].astype(str).tolist()
         else:
             labels = None
-
         obj = [labels]
         dist.broadcast_object_list(obj, src=0)
         labels = obj[0]
         adata_rna.obs[celltype_key] = pd.Categorical(labels)
         dist.barrier()
-    else:
-        pass
 
     by_ct = score_by_celltype(
         model,
@@ -1324,7 +1099,7 @@ def main_run(
         adata_snv,
         ann_df,
         celltype_key=celltype_key,
-        top_k_attention=top_k_attention,  # Retained as a backward-compatible config key.
+        top_k_attention=top_k_attention,
         attn_batch=score_attn_batch,
         device=device,
         cell_batch=score_cell_batch,
@@ -1429,7 +1204,6 @@ def main_run(
 
 def _cleanup_distributed() -> None:
     """Synchronize and tear down distributed process groups if active."""
-
     if dist.is_available() and dist.is_initialized():
         dist.barrier()
         dist.destroy_process_group()
@@ -1437,13 +1211,12 @@ def _cleanup_distributed() -> None:
 
 def main(argv: Optional[Iterable[str]] = None) -> None:
     """Command-line entry point for executing the SNV perturbation workflow."""
-
     parser = argparse.ArgumentParser(
         prog="prismsnv snv_effect",
         description=(
             "Train or evaluate the SNV perturbation model using aligned RNA and barcode-by-SNV AnnData inputs. "
             "Exports latent-contribution SNV rankings, perturbation scores, and downstream plots for functional effect analysis."
-        )
+        ),
     )
     parser.add_argument(
         "-y",
@@ -1486,65 +1259,22 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     min_cnt = yaml_config.get("min_cnt", 100)
     n_top = yaml_config.get("n_top", 50)
     batch_size_train = yaml_config.get("batch_size_train", 256)
-    num_epochs = yaml_config.get("num_epochs", 500)
+    num_epochs = yaml_config.get("num_epochs", 100)
     latent_dim = yaml_config.get("latent_dim", 128)
-    snv_emb_dim = yaml_config.get("snv_emb_dim", 64)
-    top_k_attention = yaml_config.get("top_k_attention", 2000)
+    snv_emb_dim = yaml_config.get("snv_emb_dim", DEFAULT_SNV_EMB_DIM)
+    top_k_attention = yaml_config.get("top_k_attention", 5000)
     attn_batch = yaml_config.get("attn_batch", 256)
     score_attn_batch = yaml_config.get("score_attn_batch", attn_batch)
     score_cell_batch = yaml_config.get("score_cell_batch", attn_batch)
-    rank_lambda_max = yaml_config.get("rank_lambda_max", RANK_LAMBDA_MAX)
-    rank_margin_max = yaml_config.get("rank_margin_max", RANK_MARGIN_MAX)
-    decoder_lr = yaml_config.get("decoder_lr", DEFAULT_DECODER_LR)
-    decoder_l2_sp_lambda = yaml_config.get(
-        "decoder_l2_sp_lambda", DEFAULT_DECODER_L2_SP_LAMBDA
-    )
-    delta_ratio_cap = yaml_config.get("delta_ratio_cap", DEFAULT_DELTA_RATIO_CAP)
-    delta_ratio_lambda = yaml_config.get(
-        "delta_ratio_lambda", DEFAULT_DELTA_RATIO_LAMBDA
-    )
-    pair_l2_lambda = yaml_config.get("pair_l2_lambda", DEFAULT_PAIR_L2_LAMBDA)
+    snv_l2_lambda = yaml_config.get("snv_l2_lambda", DEFAULT_SNV_L2_LAMBDA)
     celltype_key = yaml_config.get("celltype_key", "cell_cluster")
     cluster_resolution = yaml_config.get("cluster_resolution", RESOLUTION)
     try:
-        rank_lambda_max = float(rank_lambda_max)
-        rank_margin_max = float(rank_margin_max)
-        decoder_lr = float(decoder_lr)
-        decoder_l2_sp_lambda = float(decoder_l2_sp_lambda)
-        delta_ratio_cap = float(delta_ratio_cap)
-        delta_ratio_lambda = float(delta_ratio_lambda)
-        pair_l2_lambda = float(pair_l2_lambda)
+        snv_l2_lambda = float(snv_l2_lambda)
     except (TypeError, ValueError):
-        parser.error(
-            "rank_lambda_max, rank_margin_max, decoder_lr, "
-            "decoder_l2_sp_lambda, delta_ratio_cap, delta_ratio_lambda, "
-            "and pair_l2_lambda must be numeric values."
-        )
-    if not all(
-        np.isfinite(val)
-        for val in (
-            rank_lambda_max,
-            rank_margin_max,
-            decoder_lr,
-            decoder_l2_sp_lambda,
-            delta_ratio_cap,
-            delta_ratio_lambda,
-            pair_l2_lambda,
-        )
-    ):
-        parser.error("Loss weights and learning rates must be finite numeric values.")
-    if rank_lambda_max < 0.0 or rank_margin_max < 0.0:
-        parser.error("rank_lambda_max and rank_margin_max must be greater than or equal to 0.")
-    if decoder_lr <= 0.0:
-        parser.error("decoder_lr must be greater than 0.")
-    if decoder_l2_sp_lambda < 0.0:
-        parser.error("decoder_l2_sp_lambda must be greater than or equal to 0.")
-    if delta_ratio_cap <= 0.0:
-        parser.error("delta_ratio_cap must be greater than 0.")
-    if delta_ratio_lambda < 0.0:
-        parser.error("delta_ratio_lambda must be greater than or equal to 0.")
-    if pair_l2_lambda < 0.0:
-        parser.error("pair_l2_lambda must be greater than or equal to 0.")
+        parser.error("snv_l2_lambda must be a numeric value.")
+    if not np.isfinite(snv_l2_lambda) or snv_l2_lambda < 0.0:
+        parser.error("snv_l2_lambda must be finite and greater than or equal to 0.")
     try:
         cluster_resolution = float(cluster_resolution)
     except (TypeError, ValueError):
@@ -1552,7 +1282,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     if cluster_resolution <= 0.0:
         parser.error("cluster_resolution must be greater than 0.")
     freeze_encoder = bool(
-        yaml_config.get("freeze_encoder", yaml_config.get("freeze_backbone", False))
+        yaml_config.get("freeze_encoder", yaml_config.get("freeze_backbone", True))
     )
     eval_only = bool(yaml_config.get("eval_only", False))
     device_name = yaml_config.get("device")
@@ -1561,7 +1291,9 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         score_attn_batch = int(score_attn_batch)
         score_cell_batch = int(score_cell_batch)
     except (TypeError, ValueError):
-        parser.error("score_attn_batch and score_cell_batch must be integer values greater than 0.")
+        parser.error(
+            "score_attn_batch and score_cell_batch must be integer values greater than 0."
+        )
     if score_attn_batch <= 0 or score_cell_batch <= 0:
         parser.error("score_attn_batch and score_cell_batch must be greater than 0.")
     try:
@@ -1590,10 +1322,14 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         ("pair_chunk", pair_chunk),
     ):
         if int_value <= 0:
-            parser.error(f"{int_key} must be an integer greater than 0 (got {int_value}).")
-    # num_epochs is only required when training actually runs; eval_only skips it.
+            parser.error(
+                f"{int_key} must be an integer greater than 0 (got {int_value})."
+            )
     if not eval_only and num_epochs <= 0:
-        parser.error(f"num_epochs must be an integer greater than 0 (got {num_epochs}).")
+        parser.error(
+            f"num_epochs must be an integer greater than 0 (got {num_epochs})."
+        )
+
     pre_train_cfg = yaml_full.get("pre_train", {})
     pre_train_training_cfg = (
         pre_train_cfg.get("training", {}) if isinstance(pre_train_cfg, dict) else {}
@@ -1621,7 +1357,9 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         snv_batch_key = snv_batch_key.strip() or "sample"
     device = torch.device(device_name) if device_name else None
 
-    _use_distributed, _rank, _world_size, device = _setup_distributed_training(device=device)
+    _use_distributed, _rank, _world_size, device = _setup_distributed_training(
+        device=device
+    )
 
     is_distributed = (
         dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
@@ -1684,13 +1422,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         pair_chunk=pair_chunk,
         rna_batch_key=rna_batch_key,
         snv_batch_key=snv_batch_key,
-        rank_lambda_max=rank_lambda_max,
-        rank_margin_max=rank_margin_max,
-        decoder_lr=decoder_lr,
-        decoder_l2_sp_lambda=decoder_l2_sp_lambda,
-        delta_ratio_cap=delta_ratio_cap,
-        delta_ratio_lambda=delta_ratio_lambda,
-        pair_l2_lambda=pair_l2_lambda,
+        snv_l2_lambda=snv_l2_lambda,
     )
     log("[INFO] Finished all workflow!")
 

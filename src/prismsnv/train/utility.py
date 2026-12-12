@@ -126,7 +126,7 @@ def log_model_parameter_summary(model: nn.Module) -> None:
 
     def count_params(module_or_tensor) -> int:
         if isinstance(module_or_tensor, torch.Tensor):
-            return module_or_tensor.numel()
+            return module_or_tensor.numel() if module_or_tensor.requires_grad else 0
         return sum(p.numel() for p in module_or_tensor.parameters() if p.requires_grad)
 
     modules_to_check = {
@@ -1087,6 +1087,17 @@ def mean_attention_per_snv(
         device = next(model.parameters()).device
 
     model.eval()
+
+    if not hasattr(model, "attn_mlp"):
+        projected = model.snv_proj(model.snv_embedding.weight.to(device))
+        flip_norms = (2.0 * torch.linalg.vector_norm(projected, ord=2, dim=1)).cpu().numpy()
+        if sparse.issparse(snv_matrix):
+            observed = np.asarray((snv_matrix != 0).sum(axis=0)).ravel() > 0
+        elif isinstance(snv_matrix, torch.Tensor):
+            observed = (snv_matrix != 0).any(dim=0).cpu().numpy()
+        else:
+            observed = np.asarray(snv_matrix != 0).any(axis=0).ravel()
+        return np.where(observed, flip_norms, 0.0).astype(np.float32, copy=False)
 
     num_snvs = snv_matrix.shape[1]
     # Small accumulators stay on GPU.
@@ -2278,6 +2289,17 @@ def batch_score_all_snvs(
     model.eval()
     model.to(device)
 
+    precomputed_latents = None
+    if hasattr(model, "decode_counterfactual_flip"):
+        precomputed_latents = _encode_latent_representation(
+            model,
+            expression_matrix,
+            device=device,
+            batch_size=max(256, cell_batch),
+        )
+        if sparse.issparse(snv_full_matrix):
+            snv_full_matrix = snv_full_matrix.tocsc()
+
     def agg1d(t: torch.Tensor):
         return (t.mean() if use_mean else t.median()).item()
 
@@ -2299,6 +2321,7 @@ def batch_score_all_snvs(
             device=device,
             cell_batch=cell_batch,
             pair_chunk=pair_chunk,
+            precomputed_latents=precomputed_latents,
         )
 
         if len(per_cell_scores) == 0:
@@ -2415,6 +2438,17 @@ def batch_score_snvs_by_cell(
     model.eval()
     model.to(device)
 
+    precomputed_latents = None
+    if hasattr(model, "decode_counterfactual_flip"):
+        precomputed_latents = _encode_latent_representation(
+            model,
+            expression_matrix,
+            device=device,
+            batch_size=max(256, cell_batch),
+        )
+        if sparse.issparse(snv_full_matrix):
+            snv_full_matrix = snv_full_matrix.tocsc()
+
     total_snvs = len(snv_indices)
     shard_indices = []
     shard_names = []
@@ -2456,6 +2490,7 @@ def batch_score_snvs_by_cell(
             cell_batch=cell_batch,
             pair_chunk=pair_chunk,
             restrict_to_carriers=True,
+            precomputed_latents=precomputed_latents,
         )
         if not per_cell_scores:
             continue
@@ -2502,6 +2537,20 @@ def batch_score_snvs_by_cell(
 
 
 
+def _extract_snv_column(
+    snv_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
+    snv_idx: int,
+) -> np.ndarray:
+    """Extract a single SNV column as a 1-D float32 NumPy array."""
+    if sparse.issparse(snv_matrix):
+        col = snv_matrix[:, snv_idx].toarray().ravel()
+    elif isinstance(snv_matrix, torch.Tensor):
+        col = snv_matrix[:, snv_idx].detach().cpu().numpy().ravel()
+    else:
+        col = np.asarray(snv_matrix[:, snv_idx]).ravel()
+    return np.asarray(col, dtype=np.float32)
+
+
 @torch.no_grad()
 def score_snv_effects(
     model,
@@ -2514,6 +2563,7 @@ def score_snv_effects(
     pair_chunk: int = DEFAULT_PAIR_CHUNK,
     eps: float = 1e-6,
     restrict_to_carriers: bool = True,
+    precomputed_latents: Optional[torch.Tensor] = None,
 ) -> Dict[str, torch.Tensor]:
     model.eval()
     device = torch.device(device)
@@ -2522,30 +2572,72 @@ def score_snv_effects(
     num_cells, num_snvs = snv_matrix.shape
     assert 0 <= snv_idx < num_snvs, f"snv_idx={snv_idx} out scope [0, {num_snvs - 1}]"
 
-    # Sparse-safe indexing.
-    if sparse.issparse(snv_matrix):
-        carriers = snv_matrix[:, snv_idx].toarray().flatten() != 0
-    else:
-        carriers = snv_matrix[:, snv_idx] != 0
-
-    # Convert carriers to NumPy.
-    if hasattr(carriers, 'cpu'):  # Torch tensor case.
-        carriers = carriers.cpu().numpy()
-    elif not isinstance(carriers, np.ndarray):
-        carriers = np.asarray(carriers)
-
+    snv_col = _extract_snv_column(snv_matrix, snv_idx)
+    carriers = snv_col != 0
     batch_label_full = batch_labels.cpu().long()
+
+    if hasattr(model, "decode_counterfactual_flip"):
+        if restrict_to_carriers:
+            if not carriers.any():
+                return {}
+            cell_indices = np.flatnonzero(carriers)
+            allele_use = torch.from_numpy(snv_col[cell_indices])
+            batch_use = batch_label_full[cell_indices]
+            latents_use = precomputed_latents[cell_indices] if precomputed_latents is not None else None
+            rna_use = None if latents_use is not None else rna_matrix[cell_indices]
+        else:
+            allele_use = torch.from_numpy(snv_col)
+            batch_use = batch_label_full
+            latents_use = precomputed_latents
+            rna_use = None if latents_use is not None else rna_matrix
+
+        scores_out = {"cosine_dist": [], "euclidean_dist": []}
+        n_subset = len(allele_use)
+        for batch_start, batch_end in chunk_iter(n_subset, cell_batch):
+            allele_batch = allele_use[batch_start:batch_end].to(device)
+            covered = allele_batch != 0
+            if not covered.any():
+                zeros = torch.zeros(batch_end - batch_start, device=device)
+                scores_out["cosine_dist"].append(zeros.cpu())
+                scores_out["euclidean_dist"].append(zeros.cpu())
+                continue
+
+            if latents_use is not None:
+                latent_representation = latents_use[batch_start:batch_end].to(device).float()
+            else:
+                expression_batch = _dense_batch_from_matrix(
+                    rna_use, slice(batch_start, batch_end), torch.float32, device=device
+                )
+                latent_representation, _ = model.encode(expression_batch)
+
+            batch_labels_batch = batch_use[batch_start:batch_end].to(device).long()
+            mu_ref, mu_alt = model.decode_counterfactual_flip(
+                latent_representation,
+                allele_batch,
+                snv_idx,
+                batch_labels_batch,
+            )
+            cos_sim_delta_cell = torch.where(
+                covered,
+                1.0 - F.cosine_similarity(mu_ref, mu_alt, dim=1, eps=eps),
+                torch.zeros_like(allele_batch),
+            )
+            euclidean_dist = torch.where(
+                covered,
+                torch.norm(mu_alt - mu_ref, p=2, dim=1),
+                torch.zeros_like(allele_batch),
+            )
+            scores_out["cosine_dist"].append(cos_sim_delta_cell.cpu())
+            scores_out["euclidean_dist"].append(euclidean_dist.cpu())
+        if not scores_out["euclidean_dist"]:
+            return {}
+        return {key: torch.cat(value, dim=0) for key, value in scores_out.items()}
+
     if restrict_to_carriers:
         if carriers.sum() == 0:
             return {}
-        if sparse.issparse(rna_matrix):
-            rna_use = rna_matrix[carriers]
-        else:
-            rna_use = rna_matrix[carriers]
-        if sparse.issparse(snv_matrix):
-            snv_use = snv_matrix[carriers]
-        else:
-            snv_use = snv_matrix[carriers]
+        rna_use = rna_matrix[carriers]
+        snv_use = snv_matrix[carriers]
         batch_use = batch_label_full[carriers]
     else:
         rna_use = rna_matrix

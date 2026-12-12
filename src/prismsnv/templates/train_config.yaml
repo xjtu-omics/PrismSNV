@@ -58,39 +58,25 @@ snv_eff:
   # Keep top N SNVs after filtering/ranking (for plots only).
   n_top: 50
   # Batch size for SNV effect training.
-  batch_size_train: 64
-  # Training epochs for the SNV effect model.
-  num_epochs: 200
+  batch_size_train: 256
+  # Maximum training epochs for the SNV effect model (validation early stopping enabled).
+  num_epochs: 100
   # Latent dimension shared with the RNA backbone.
   latent_dim: 128
-  # SNV embedding dimension.
-  snv_emb_dim: 64
+  # Low-rank SNV embedding dimension.
+  snv_emb_dim: 16
+  # Per-SNV L2 ridge penalty weight on projected latent shift vectors; set to 0 to disable.
+  snv_l2_lambda: 1.0
   # Number of SNVs retained by latent-contribution screening.
   top_k_attention: 5000
   # Batch size for latent-contribution screening.
-  attn_batch: 128
+  attn_batch: 256
   # Batch size used for latent-contribution ranking within each cell type.
   # If omitted, it falls back to attn_batch.
-  score_attn_batch: 128
+  score_attn_batch: 256
   # Batch size used by score_by_celltype() for per-cell counterfactual SNV scoring.
   # If omitted, it falls back to attn_batch.
   score_cell_batch: 128
-  # Maximum weight of the rank-loss term that compares true SNV assignments against same-batch shuffled negatives.
-  # Set to 0 to skip negative sampling and the extra rank-loss forward pass.
-  rank_lambda_max: 0.05
-  # Maximum margin enforced between true-pair loss and shuffled-negative loss in the rank-loss term.
-  rank_margin_max: 0.05
-  # Decoder learning rate; SNV-specific modules retain the main 1e-3 learning rate.
-  decoder_lr: 0.0001
-  # L2-SP weight anchoring copied decoder parameters to their pretrained values.
-  # Set to 0 to skip reference tensor copies and the anchoring loss.
-  decoder_l2_sp_lambda: 0.0
-  # Per-cell upper bound for ||delta_z|| / ||z|| before the soft penalty applies.
-  delta_ratio_cap: 0.8
-  # Weight of the squared soft penalty above delta_ratio_cap; set to 0 to disable.
-  delta_ratio_lambda: 100.0
-  # Per-cell L2 penalty weight on individual (cell, SNV) latent shifts; set to 0 to disable.
-  pair_l2_lambda: 4.5
   # Pretrained backbone checkpoint and gene list are loaded from result_folder.
   # Freeze RNA backbone parameters during SNV training.
   freeze_backbone: true
