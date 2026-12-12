@@ -788,7 +788,11 @@ def main_run(
     cluster_resolution: float = RESOLUTION,
     snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
 ):
-    del freeze_encoder  # RNA backbone is always frozen in basal-latent decoupling.
+    if not freeze_encoder:
+        raise ValueError(
+            "freeze_encoder=False is not supported; the RNA backbone is always frozen."
+        )
+    del score_attn_batch
     os.makedirs(result_folder, exist_ok=True)
     if backbone_ckpt is None:
         candidate_backbone = os.path.join(result_folder, "rna_backbone_pretrained.pt")
@@ -797,8 +801,6 @@ def main_run(
     use_distributed, rank, world_size, device = _setup_distributed_training(
         device=device
     )
-    if score_attn_batch is None:
-        score_attn_batch = attn_batch
     if score_cell_batch is None:
         score_cell_batch = attn_batch
     set_seed(42)
@@ -1100,7 +1102,7 @@ def main_run(
         ann_df,
         celltype_key=celltype_key,
         top_k_attention=top_k_attention,
-        attn_batch=score_attn_batch,
+        attn_batch=attn_batch,
         device=device,
         cell_batch=score_cell_batch,
         pair_chunk=pair_chunk,
@@ -1264,7 +1266,6 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     snv_emb_dim = yaml_config.get("snv_emb_dim", DEFAULT_SNV_EMB_DIM)
     top_k_attention = yaml_config.get("top_k_attention", 5000)
     attn_batch = yaml_config.get("attn_batch", 256)
-    score_attn_batch = yaml_config.get("score_attn_batch", attn_batch)
     score_cell_batch = yaml_config.get("score_cell_batch", attn_batch)
     snv_l2_lambda = yaml_config.get("snv_l2_lambda", DEFAULT_SNV_L2_LAMBDA)
     celltype_key = yaml_config.get("celltype_key", "cell_cluster")
@@ -1281,21 +1282,20 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         parser.error("cluster_resolution must be a numeric value greater than 0.")
     if cluster_resolution <= 0.0:
         parser.error("cluster_resolution must be greater than 0.")
-    freeze_encoder = bool(
-        yaml_config.get("freeze_encoder", yaml_config.get("freeze_backbone", True))
-    )
+    for freeze_key in ("freeze_encoder", "freeze_backbone"):
+        if freeze_key in yaml_config and yaml_config[freeze_key] is not None:
+            if not bool(yaml_config[freeze_key]):
+                parser.error(
+                    f"{freeze_key}=false is not supported; the RNA backbone is always frozen."
+                )
     eval_only = bool(yaml_config.get("eval_only", False))
     device_name = yaml_config.get("device")
-    pair_chunk = yaml_config.get("pair_chunk", DEFAULT_PAIR_CHUNK)
     try:
-        score_attn_batch = int(score_attn_batch)
         score_cell_batch = int(score_cell_batch)
     except (TypeError, ValueError):
-        parser.error(
-            "score_attn_batch and score_cell_batch must be integer values greater than 0."
-        )
-    if score_attn_batch <= 0 or score_cell_batch <= 0:
-        parser.error("score_attn_batch and score_cell_batch must be greater than 0.")
+        parser.error("score_cell_batch must be an integer value greater than 0.")
+    if score_cell_batch <= 0:
+        parser.error("score_cell_batch must be greater than 0.")
     try:
         min_cnt = int(min_cnt)
         n_top = int(n_top)
@@ -1305,11 +1305,10 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         snv_emb_dim = int(snv_emb_dim)
         top_k_attention = int(top_k_attention)
         attn_batch = int(attn_batch)
-        pair_chunk = int(pair_chunk)
     except (TypeError, ValueError):
         parser.error(
             "min_cnt, n_top, batch_size_train, num_epochs, latent_dim, snv_emb_dim, "
-            "top_k_attention, attn_batch, and pair_chunk must be integer values."
+            "top_k_attention, and attn_batch must be integer values."
         )
     for int_key, int_value in (
         ("min_cnt", min_cnt),
@@ -1319,7 +1318,6 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         ("snv_emb_dim", snv_emb_dim),
         ("top_k_attention", top_k_attention),
         ("attn_batch", attn_batch),
-        ("pair_chunk", pair_chunk),
     ):
         if int_value <= 0:
             parser.error(
@@ -1411,15 +1409,12 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         batch_emb_dim=batch_emb_dim,
         top_k_attention=top_k_attention,
         attn_batch=attn_batch,
-        score_attn_batch=score_attn_batch,
         score_cell_batch=score_cell_batch,
         device=device,
-        freeze_encoder=freeze_encoder,
         eval_only=eval_only,
         result_folder=result_folder,
         celltype_key=celltype_key,
         cluster_resolution=cluster_resolution,
-        pair_chunk=pair_chunk,
         rna_batch_key=rna_batch_key,
         snv_batch_key=snv_batch_key,
         snv_l2_lambda=snv_l2_lambda,
