@@ -107,7 +107,7 @@ DEFAULT_SNV_L2_LAMBDA = 1.0
 DEFAULT_N_BASAL_CLUSTERS = 5
 MIN_BASAL_GROUP_CELLS = 20
 DEFAULT_VAL_FRACTION = 0.1
-DEFAULT_EARLY_STOP_PATIENCE = 15
+DEFAULT_EARLY_STOP_PATIENCE = 25
 
 
 def _save_snv_name_array(path: str, snv_names: Iterable[str], label: str) -> None:
@@ -303,6 +303,61 @@ def _estimate_group_alt_fractions(
         has_obs = tot > 0
         p_group[gid, has_obs] = (pos[has_obs] / tot[has_obs]).astype(np.float32)
     return p_group
+
+
+def _compute_umi_residualized_basal_target(
+    z_obs: np.ndarray,
+    log_umi: np.ndarray,
+    group_array: np.ndarray,
+    train_indices: np.ndarray,
+    n_groups: int,
+    k_clusters: int,
+    batch_means: np.ndarray,
+) -> np.ndarray:
+    """Compute per-(batch, coarse cluster) basal targets orthogonal to ``log_umi``.
+
+    Fits ``z_obs ~ intercept + beta * log_umi`` strictly on training cells within each
+    basal group (falling back to the batch mean and global UMI slope for small groups)
+    so library-size variance embedded in the RNA latent cannot leak into SNV shifts.
+    """
+    z_target = np.empty_like(z_obs, dtype=np.float32)
+    z_tr_all = z_obs[train_indices].astype(np.float64)
+    u_tr_all = log_umi[train_indices].astype(np.float64)
+    u_global_mean = float(u_tr_all.mean())
+    z_global_mean = z_tr_all.mean(axis=0)
+    uc_global = u_tr_all - u_global_mean
+    denom_global = float(uc_global @ uc_global)
+    beta_global = (
+        (uc_global @ (z_tr_all - z_global_mean)) / denom_global
+        if denom_global > 1e-12
+        else np.zeros(z_obs.shape[1], dtype=np.float64)
+    )
+
+    for gid in range(n_groups):
+        all_g = np.flatnonzero(group_array == gid)
+        if all_g.size == 0:
+            continue
+        tr_g = train_indices[group_array[train_indices] == gid]
+        if tr_g.size >= MIN_BASAL_GROUP_CELLS:
+            u_g = log_umi[tr_g].astype(np.float64)
+            z_g = z_obs[tr_g].astype(np.float64)
+            u_mean = float(u_g.mean())
+            z_mean = z_g.mean(axis=0)
+            uc = u_g - u_mean
+            denom = float(uc @ uc)
+            beta = (uc @ (z_g - z_mean)) / denom if denom > 1e-12 else beta_global
+            z_target[all_g] = (
+                (z_obs[all_g].astype(np.float64) - z_mean)
+                - np.outer(log_umi[all_g] - u_mean, beta)
+            ).astype(np.float32)
+        else:
+            batch_mean = batch_means[gid // k_clusters].astype(np.float64)
+            z_target[all_g] = (
+                (z_obs[all_g].astype(np.float64) - batch_mean)
+                - np.outer(log_umi[all_g] - u_global_mean, beta_global)
+            ).astype(np.float32)
+
+    return z_target
 
 
 def _estimate_batch_alt_fractions(
@@ -733,17 +788,15 @@ def train_snv_perturbation_model(
         )
     target_model.batch_basal_latent.copy_(torch.from_numpy(batch_means).to(device))
 
-    if k_eff == 1:
-        group_basal_means = batch_means
-    else:
-        group_basal_means = np.empty((n_groups, target_model.latent_dim), dtype=np.float32)
-        for gid in range(n_groups):
-            mask = group_array[train_idx] == gid
-            group_basal_means[gid] = (
-                z_obs[train_idx[mask]].mean(axis=0).astype(np.float32)
-                if int(mask.sum()) >= MIN_BASAL_GROUP_CELLS
-                else batch_means[gid // k_eff]
-            )
+    z_target = _compute_umi_residualized_basal_target(
+        z_obs=z_obs,
+        log_umi=log_umi,
+        group_array=group_array,
+        train_indices=train_idx,
+        n_groups=n_groups,
+        k_clusters=k_eff,
+        batch_means=batch_means,
+    )
 
     # Estimate covered allele fractions on training cells per (batch, coarse cluster).
     g_csr = _to_csr_matrix(snv_matrix)
@@ -756,11 +809,13 @@ def train_snv_perturbation_model(
     )
     g_centered = _build_centered_snv_csr(g_csr, group_array, p_group)
 
-    z_basal = group_basal_means[group_array]
-    z_target_gpu = torch.from_numpy((z_obs - z_basal).astype(np.float32)).to(device)
+    z_target_gpu = torch.from_numpy(z_target).to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.0)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, num_epochs), eta_min=lr * 0.05
+    )
 
     if is_rank0:
         log(
@@ -835,6 +890,8 @@ def train_snv_perturbation_model(
             epoch_totals[2] += float(reg_loss.detach()) * bs_cur
             epoch_totals[3] += float(delta_norm_mean) * bs_cur
             n_seen += bs_cur
+
+        scheduler.step()
 
         count_tensor = torch.tensor(float(n_seen), device=device, dtype=torch.float64)
         if use_distributed:
