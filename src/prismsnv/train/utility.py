@@ -1902,9 +1902,6 @@ def _compute_single_metric_cell_perturbation(
         )
         perturbation[cell_indices] = contributions
 
-    if score_column == "score_euclidean":
-        perturbation = np.log1p(perturbation)
-
     return perturbation
 
 
@@ -2551,6 +2548,26 @@ def _extract_snv_column(
     return np.asarray(col, dtype=np.float32)
 
 
+def _counterfactual_expression_distances(
+    mu_ref: torch.Tensor,
+    mu_alt: torch.Tensor,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute scale-invariant counterfactual expression distances.
+
+    Returns ``(chord_dist, rel_euclidean_dist)`` where ``chord_dist`` is the
+    linearized cosine chord distance ``sqrt(2 * clamp(1 - cos, min=0))`` and
+    ``rel_euclidean_dist`` is ``||mu_alt - mu_ref||_2 / (||mu_ref||_2 + eps)``.
+    """
+    cos_sim = F.cosine_similarity(mu_ref, mu_alt, dim=1, eps=eps)
+    chord_dist = torch.sqrt(2.0 * torch.clamp(1.0 - cos_sim, min=0.0))
+    ref_norm = torch.linalg.vector_norm(mu_ref, ord=2, dim=1)
+    rel_euclidean_dist = torch.linalg.vector_norm(mu_alt - mu_ref, ord=2, dim=1) / (
+        ref_norm + eps
+    )
+    return chord_dist, rel_euclidean_dist
+
+
 @torch.no_grad()
 def score_snv_effects(
     model,
@@ -2617,16 +2634,12 @@ def score_snv_effects(
                 snv_idx,
                 batch_labels_batch,
             )
-            cos_sim_delta_cell = torch.where(
-                covered,
-                1.0 - F.cosine_similarity(mu_ref, mu_alt, dim=1, eps=eps),
-                torch.zeros_like(allele_batch),
+            chord_dist, rel_euclidean_dist = _counterfactual_expression_distances(
+                mu_ref, mu_alt, eps=eps
             )
-            euclidean_dist = torch.where(
-                covered,
-                torch.norm(mu_alt - mu_ref, p=2, dim=1),
-                torch.zeros_like(allele_batch),
-            )
+            zeros = torch.zeros_like(chord_dist)
+            cos_sim_delta_cell = torch.where(covered, chord_dist, zeros)
+            euclidean_dist = torch.where(covered, rel_euclidean_dist, zeros)
             scores_out["cosine_dist"].append(cos_sim_delta_cell.cpu())
             scores_out["euclidean_dist"].append(euclidean_dist.cpu())
         if not scores_out["euclidean_dist"]:
@@ -2705,12 +2718,13 @@ def score_snv_effects(
             pair_chunk=pair_chunk,
         )
 
-        # Cosine distance.
-        cos_sim = F.cosine_similarity(mu_ref, mu_alt, dim=1, eps=eps)  # [B]
-        cos_sim_delta_cell = 1.0 - cos_sim
+        chord_dist, rel_euclidean_dist = _counterfactual_expression_distances(
+            mu_ref, mu_alt, eps=eps
+        )
+        zeros = torch.zeros_like(chord_dist)
+        cos_sim_delta_cell = torch.where(covered, chord_dist, zeros)
+        euclidean_dist = torch.where(covered, rel_euclidean_dist, zeros)
         scores_out["cosine_dist"].append(cos_sim_delta_cell.cpu())
-        # Euclidean distance.
-        euclidean_dist = torch.norm(mu_alt - mu_ref, p=2, dim=1)
         scores_out["euclidean_dist"].append(euclidean_dist.cpu())
     if not scores_out["euclidean_dist"]:
         return {}
