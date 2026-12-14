@@ -317,8 +317,9 @@ def _compute_umi_residualized_basal_target(
     """Compute per-(batch, coarse cluster) basal targets orthogonal to ``log_umi``.
 
     Fits ``z_obs ~ intercept + beta * log_umi`` strictly on training cells within each
-    basal group (falling back to the batch mean and global UMI slope for small groups)
-    so library-size variance embedded in the RNA latent cannot leak into SNV shifts.
+    basal group (falling back to the per-batch mean, log-UMI mean, and UMI slope for
+    small groups) so library-size variance embedded in the RNA latent cannot leak into
+    SNV shifts.
     """
     z_target = np.empty_like(z_obs, dtype=np.float32)
     z_tr_all = z_obs[train_indices].astype(np.float64)
@@ -333,10 +334,31 @@ def _compute_umi_residualized_basal_target(
         else np.zeros(z_obs.shape[1], dtype=np.float64)
     )
 
+    n_batches = batch_means.shape[0]
+    batch_u_means = np.full(n_batches, u_global_mean, dtype=np.float64)
+    batch_betas = np.tile(beta_global[None, :], (n_batches, 1))
+    batch_train = group_array[train_indices] // k_clusters
+    for batch_id in range(n_batches):
+        tr_b = train_indices[batch_train == batch_id]
+        if tr_b.size == 0:
+            continue
+        u_b = log_umi[tr_b].astype(np.float64)
+        u_bm = float(u_b.mean())
+        batch_u_means[batch_id] = u_bm
+        if tr_b.size >= MIN_BASAL_GROUP_CELLS:
+            uc_b = u_b - u_bm
+            denom_b = float(uc_b @ uc_b)
+            if denom_b > 1e-12:
+                z_b = z_obs[tr_b].astype(np.float64)
+                batch_betas[batch_id] = (
+                    uc_b @ (z_b - batch_means[batch_id].astype(np.float64))
+                ) / denom_b
+
     for gid in range(n_groups):
         all_g = np.flatnonzero(group_array == gid)
         if all_g.size == 0:
             continue
+        batch_id = gid // k_clusters
         tr_g = train_indices[group_array[train_indices] == gid]
         if tr_g.size >= MIN_BASAL_GROUP_CELLS:
             u_g = log_umi[tr_g].astype(np.float64)
@@ -345,16 +367,16 @@ def _compute_umi_residualized_basal_target(
             z_mean = z_g.mean(axis=0)
             uc = u_g - u_mean
             denom = float(uc @ uc)
-            beta = (uc @ (z_g - z_mean)) / denom if denom > 1e-12 else beta_global
+            beta = (uc @ (z_g - z_mean)) / denom if denom > 1e-12 else batch_betas[batch_id]
             z_target[all_g] = (
                 (z_obs[all_g].astype(np.float64) - z_mean)
                 - np.outer(log_umi[all_g] - u_mean, beta)
             ).astype(np.float32)
         else:
-            batch_mean = batch_means[gid // k_clusters].astype(np.float64)
+            batch_mean = batch_means[batch_id].astype(np.float64)
             z_target[all_g] = (
                 (z_obs[all_g].astype(np.float64) - batch_mean)
-                - np.outer(log_umi[all_g] - u_global_mean, beta_global)
+                - np.outer(log_umi[all_g] - batch_u_means[batch_id], batch_betas[batch_id])
             ).astype(np.float32)
 
     return z_target
