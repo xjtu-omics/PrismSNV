@@ -16,7 +16,7 @@ import yaml
 from multiprocessing import Pool, cpu_count, Process, Queue
 from multiprocessing.util import Finalize
 from queue import Empty, Queue as ThreadQueue
-from scipy.sparse import csr_matrix, lil_matrix, hstack
+from scipy.sparse import lil_matrix, hstack
 from collections import defaultdict
 from contextlib import ExitStack
 from datetime import datetime
@@ -1219,15 +1219,6 @@ def read_cb_list_spatial(cb_file):
     df = _read_barcode_table(cb_file, 6, ["barcode", "in_tissue", "x", "y", "px", "py"])
     in_tissue = pd.to_numeric(df["in_tissue"].str.strip(), errors="coerce")
     return df.loc[in_tissue == 1, "barcode"].tolist()
-
-
-def read_cb_df_spatial(cb_file):
-    """Read in-tissue spatial barcode rows; numeric-only identifiers are rejected."""
-
-    df = _read_barcode_table(cb_file, 6, ["barcode", "in_tissue", "x", "y", "px", "py"])
-    in_tissue = pd.to_numeric(df["in_tissue"].str.strip(), errors="coerce")
-    df["in_tissue"] = in_tissue
-    return df.loc[in_tissue == 1].copy()
 
 
 def read_cb_list_sc(cb_file):
