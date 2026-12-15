@@ -1060,11 +1060,9 @@ def score_by_celltype(
     adata_snv,
     ann_df,
     celltype_key: str = None,
-    groups: list = None,
     top_k_attention: int = 2000,
     device=None,
     cell_batch: int = 128,
-    use_mean: bool = True,
     batch_key: str = "batch",
     rank_snvs_fn: Optional[Callable[..., pd.DataFrame]] = None,
     batch_categories: Optional[List[str]] = None,
@@ -1089,12 +1087,11 @@ def score_by_celltype(
     min_cell = 20
     assert celltype_key in adata_rna.obs.columns, f"{celltype_key} not in adata_rna.obs"
 
-    if groups is None:
-        groups = (
-            list(pd.Categorical(adata_rna.obs[celltype_key]).categories)
-            if pd.api.types.is_categorical_dtype(adata_rna.obs[celltype_key])
-            else sorted(adata_rna.obs[celltype_key].dropna().unique().tolist())
-        )
+    groups = (
+        list(pd.Categorical(adata_rna.obs[celltype_key]).categories)
+        if pd.api.types.is_categorical_dtype(adata_rna.obs[celltype_key])
+        else sorted(adata_rna.obs[celltype_key].dropna().unique().tolist())
+    )
 
     results = {}
     log("[INFO] Groups number: %d", len(groups))
@@ -1205,7 +1202,6 @@ def score_by_celltype(
             ann_df=ann_df,
             device=device,
             cell_batch=cell_batch,
-            use_mean=use_mean,
         )
         df_scores.insert(0, "celltype", group_name)
         if rank == 0:
@@ -2066,7 +2062,6 @@ def batch_score_all_snvs(
     ann_df,
     device: str = None,
     cell_batch: int = 128,
-    use_mean: bool = True,
 ):
     """
     Distributed & memory-safe batch scoring.
@@ -2120,9 +2115,6 @@ def batch_score_all_snvs(
     if sparse.issparse(snv_full_matrix):
         snv_full_matrix = snv_full_matrix.tocsc()
 
-    def agg1d(t: torch.Tensor):
-        return (t.mean() if use_mean else t.median()).item()
-
     local_rows = []
 
     # Score local SNVs.
@@ -2148,8 +2140,8 @@ def batch_score_all_snvs(
             snv_score_cosine_distance = 0.0
             snv_score_euclidean = 0.0
         else:
-            snv_score_cosine_distance = float(agg1d(per_cell_scores["cosine_dist"]))
-            snv_score_euclidean = float(agg1d(per_cell_scores["euclidean_dist"]))
+            snv_score_cosine_distance = float(per_cell_scores["cosine_dist"].mean().item())
+            snv_score_euclidean = float(per_cell_scores["euclidean_dist"].mean().item())
 
         # Variant annotation.
         ann_fields = _extract_annotation_metadata(ann_df, snv_name)

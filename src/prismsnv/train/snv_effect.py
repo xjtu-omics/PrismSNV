@@ -905,7 +905,6 @@ def main_run(
     score_cell_batch: Optional[int] = None,
     device: Optional[torch.device] = None,
     backbone_ckpt: Optional[str] = None,
-    freeze_encoder: bool = True,
     gene_list_path: Optional[str] = None,
     marker_genes_top10_path: Optional[str] = None,
     model_ckpt: Optional[str] = None,
@@ -918,10 +917,6 @@ def main_run(
     snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
     n_basal_clusters: int = DEFAULT_N_BASAL_CLUSTERS,
 ):
-    if not freeze_encoder:
-        raise ValueError(
-            "freeze_encoder=False is not supported; the RNA backbone is always frozen."
-        )
     if int(n_basal_clusters) < 1:
         raise ValueError(f"n_basal_clusters must be >= 1 (got {n_basal_clusters}).")
     os.makedirs(result_folder, exist_ok=True)

@@ -367,8 +367,7 @@ def pretrain_rna_backbone(
             current_lambda_adv = lambda_adv * adv_scale
         else:
             current_lambda_adv = 0.0
-        if hasattr(model, "lambda_adv"):
-            model.lambda_adv = current_lambda_adv
+        model.lambda_adv = current_lambda_adv
 
         total = 0.0
         n_train_samples = 0
