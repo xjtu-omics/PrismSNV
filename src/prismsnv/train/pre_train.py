@@ -563,18 +563,6 @@ def safe_load_backbone_into_snv_model(
     return snv_model
 
 
-def freeze_encoder_only(model: nn.Module):
-    """Freeze encoder side only; keep decoder & SNV heads trainable."""
-    for name, p in model.named_parameters():
-        if (name.startswith("encoder") or
-                name.startswith("encoder_mu") or
-                name.startswith("encoder_log_var")):
-            p.requires_grad = False
-        else:
-            p.requires_grad = True
-    return (p for p in model.parameters() if p.requires_grad)
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="prismsnv pre_train",

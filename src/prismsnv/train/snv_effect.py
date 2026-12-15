@@ -30,7 +30,6 @@ try:
         validate_checkpoint_metadata,
     )
     from .utility import (
-        DEFAULT_PAIR_CHUNK,
         RESOLUTION,
         _align_celltypes_for_scores,
         _distributed_env_ready,
@@ -65,7 +64,6 @@ except ImportError:
         validate_checkpoint_metadata,
     )
     from utility import (
-        DEFAULT_PAIR_CHUNK,
         RESOLUTION,
         _align_celltypes_for_scores,
         _distributed_env_ready,
@@ -471,14 +469,10 @@ def _stratified_train_val_split(
 @torch.no_grad()
 def mean_latent_contribution_per_snv(
     model: nn.Module,
-    rna_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
     snv_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
-    batch_size: int = 256,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
     device: Optional[torch.device] = None,
 ) -> np.ndarray:
     """Compute exact latent flip magnitude ``2 * ||W e_j||_2`` for observed SNVs."""
-    del rna_matrix, batch_size, pair_chunk
     if device is None:
         device = next(model.parameters()).device
 
@@ -498,23 +492,13 @@ def mean_latent_contribution_per_snv(
 
 def rank_snvs_by_latent_contribution(
     model: nn.Module,
-    rna_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
     snv_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
     adata_snv: AnnData,
     top_k: int = 2000,
-    batch_size: int = 256,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
     device: Optional[torch.device] = None,
 ) -> pd.DataFrame:
     """Rank SNVs by their latent flip contribution."""
-    scores = mean_latent_contribution_per_snv(
-        model,
-        rna_matrix,
-        snv_matrix,
-        batch_size=batch_size,
-        pair_chunk=pair_chunk,
-        device=device,
-    )
+    scores = mean_latent_contribution_per_snv(model, snv_matrix, device=device)
     order = np.argsort(scores)[::-1]
     top_idx = order[:top_k]
     return pd.DataFrame(
@@ -588,23 +572,6 @@ class SNVPerturbationModel(nn.Module):
         log_variance = self.encoder_log_var(hidden_representation)
         return mean, log_variance
 
-    def reparameterize(
-        self, mean: torch.Tensor, log_variance: torch.Tensor
-    ) -> torch.Tensor:
-        std_dev = torch.exp(0.5 * log_variance)
-        noise = torch.randn_like(std_dev)
-        return mean + noise * std_dev
-
-    def allele_coefficient(
-        self,
-        observed: torch.Tensor,
-        batch_indices: torch.Tensor,
-        snv_indices: torch.Tensor,
-    ) -> torch.Tensor:
-        """Map non-zero alleles in {-1, +1} to per-batch zero-mean covered coefficients."""
-        p = self.batch_alt_fraction[batch_indices, snv_indices]
-        return torch.where(observed > 0, 2.0 * (1.0 - p), -2.0 * p).unsqueeze(1)
-
     def compute_delta_latent_from_bag(
         self,
         bag_indices: torch.Tensor,
@@ -621,35 +588,6 @@ class SNVPerturbationModel(nn.Module):
         )
         return self.snv_proj(weighted_emb)
 
-    def compute_delta_latent(
-        self,
-        G: torch.Tensor,
-        batch_indices: torch.Tensor,
-        pair_chunk: int = DEFAULT_PAIR_CHUNK,
-    ) -> torch.Tensor:
-        """Compute per-cell latent shifts from a {-1, 0, +1} SNV tensor."""
-        del pair_chunk
-        device = G.device
-        batch_size = G.shape[0]
-        batch_long = batch_indices.to(device=device, dtype=torch.long)
-        nonzero_mask = G != 0
-        nonzero_pairs = nonzero_mask.nonzero(as_tuple=False)
-        if nonzero_pairs.numel() == 0:
-            return torch.zeros(
-                (batch_size, self.latent_dim),
-                device=device,
-                dtype=self.snv_embedding.weight.dtype,
-            )
-
-        cell_idx = nonzero_pairs[:, 0]
-        snv_idx = nonzero_pairs[:, 1]
-        weights = self.allele_coefficient(
-            G[cell_idx, snv_idx], batch_long[cell_idx], snv_idx
-        ).squeeze(1)
-        counts = nonzero_mask.sum(dim=1, dtype=torch.long)
-        offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)[:-1]])
-        return self.compute_delta_latent_from_bag(snv_idx, offsets, weights)
-
     @torch.no_grad()
     def decode_latent(
         self,
@@ -663,20 +601,6 @@ class SNVPerturbationModel(nn.Module):
         mu = torch.exp(torch.clamp(self.decoder(decoder_inp), max=20.0))
         theta = F.softplus(self.raw_theta) + 1e-5
         return mu, theta
-
-    @torch.no_grad()
-    def decode_sparse(
-        self,
-        z: torch.Tensor,
-        G: torch.Tensor,
-        batch_indices: torch.Tensor,
-        pair_chunk: int = DEFAULT_PAIR_CHUNK,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Decode basal latent + SNV perturbation into gene expression means."""
-        batch_long = batch_indices.to(device=z.device, dtype=torch.long)
-        z_basal = self.batch_basal_latent[batch_long]
-        delta_latent = self.compute_delta_latent(G, batch_long, pair_chunk=pair_chunk)
-        return self.decode_latent(z_basal + delta_latent, batch_long)
 
     @torch.no_grad()
     def decode_counterfactual_flip(
@@ -978,7 +902,6 @@ def main_run(
     batch_emb_dim: int = 16,
     top_k_attention: int = 5000,
     attn_batch: int = 256,
-    score_attn_batch: Optional[int] = None,
     score_cell_batch: Optional[int] = None,
     device: Optional[torch.device] = None,
     backbone_ckpt: Optional[str] = None,
@@ -989,7 +912,6 @@ def main_run(
     eval_only: bool = False,
     result_folder: str = "./snv_result",
     celltype_key: str = "cell_cluster",
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
     rna_batch_key: str = "batch",
     snv_batch_key: str = "sample",
     cluster_resolution: float = RESOLUTION,
@@ -1002,7 +924,6 @@ def main_run(
         )
     if int(n_basal_clusters) < 1:
         raise ValueError(f"n_basal_clusters must be >= 1 (got {n_basal_clusters}).")
-    del score_attn_batch
     os.makedirs(result_folder, exist_ok=True)
     if backbone_ckpt is None:
         candidate_backbone = os.path.join(result_folder, "rna_backbone_pretrained.pt")
@@ -1037,7 +958,7 @@ def main_run(
     eval_only = resolve_eval_only_checkpoint(eval_only, model_ckpt)
     checkpoint = load_snv_checkpoint(model_ckpt) if eval_only else None
 
-    ann_df = _prepare_annotation_dataframe(ann_df, adata_snv.var_names)
+    ann_df = _prepare_annotation_dataframe(ann_df)
 
     if marker_genes_top10_path is None:
         marker_genes_top10_path = os.path.join(
@@ -1214,12 +1135,9 @@ def main_run(
         log("[INFO] Compute mean latent flip contribution per SNV")
         top_snv_df = rank_snvs_by_latent_contribution(
             model,
-            X_tensor,
             G_tensor,
             adata_snv,
             top_k=top_k_attention,
-            batch_size=attn_batch,
-            pair_chunk=pair_chunk,
             device=device,
         )
         screening_path = os.path.join(result_folder, "top_snv_attention.csv")
@@ -1253,7 +1171,6 @@ def main_run(
             cell_ids=adata_snv.obs_names.tolist(),
             device=device,
             cell_batch=attn_batch,
-            pair_chunk=pair_chunk,
         )
         per_cell_scores_path = os.path.join(
             result_folder, "snv_perturbation_scores_by_cell.csv"
@@ -1314,10 +1231,8 @@ def main_run(
         ann_df,
         celltype_key=celltype_key,
         top_k_attention=top_k_attention,
-        attn_batch=attn_batch,
         device=device,
         cell_batch=score_cell_batch,
-        pair_chunk=pair_chunk,
         batch_key=rna_batch_key,
         rank_snvs_fn=rank_snvs_by_latent_contribution,
         batch_categories=batch_categories,

@@ -21,8 +21,6 @@ from scipy import sparse
 from anndata import AnnData
 from tqdm import tqdm
 
-# Default pair chunk size.
-DEFAULT_PAIR_CHUNK = 20_000
 # Default Leiden resolution.
 RESOLUTION = 0.4
 # Defaults for SNV co-occurrence de-duplication before final celltype score export.
@@ -137,8 +135,6 @@ def log_model_parameter_summary(model: nn.Module) -> None:
         "Batch Embedding": getattr(model, "batch_emb", None),
         "Dispersion (Theta)": getattr(model, "raw_theta", None),
         "SNV Embedding": getattr(model, "snv_embedding", None),
-        "Attention MLP": getattr(model, "attn_mlp", None),
-        "Conditional MLP": getattr(model, "cond_mlp", None),
         "SNV Projection": getattr(model, "snv_proj", None),
     }
 
@@ -235,9 +231,7 @@ def _read_annotation_table(path: str) -> pd.DataFrame:
             ) from fallback_exc
 
 
-def _prepare_annotation_dataframe(
-    ann_df: pd.DataFrame, snv_names: Optional[Iterable[str]] = None
-) -> pd.DataFrame:
+def _prepare_annotation_dataframe(ann_df: pd.DataFrame) -> pd.DataFrame:
     """Normalise annotation tables for downstream SNV metadata lookup."""
 
     if ann_df is None:
@@ -1001,19 +995,6 @@ def align_adata_rna_with_genes(adata_rna, gene_list: List[str]):
     return adata_rna[:, gene_list].copy()
 
 
-def _strip_cell_prefix_before_underscore(cell_id: object) -> str:
-    """Return the barcode portion after a sample prefix like ``SCC01_BARCODE``."""
-
-    text = str(cell_id).strip()
-    if "_" not in text:
-        return text
-    return text.rsplit("_", 1)[1]
-
-
-def _prefix_stripped_cell_index(obs_names: Iterable[object]) -> pd.Index:
-    return pd.Index(_strip_cell_prefix_before_underscore(name) for name in obs_names)
-
-
 def _dense_batch_from_matrix(
     matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
     indices,
@@ -1052,145 +1033,6 @@ class LazyAnndataDataset(Dataset):
         return index
 
 
-def make_lazy_collate_fn(
-    rna_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
-    snv_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
-    batch_labels: Union[torch.Tensor, np.ndarray],
-):
-    def _collate(indices: List[int]):
-        idx = np.asarray(indices, dtype=np.int64)
-        expression_batch = _dense_batch_from_matrix(rna_matrix, idx, torch.float32)
-        snv_batch = _dense_batch_from_matrix(snv_matrix, idx, torch.float32)
-        if isinstance(batch_labels, torch.Tensor):
-            batch_labels_batch = batch_labels[idx]
-        else:
-            batch_labels_batch = torch.from_numpy(np.asarray(batch_labels)[idx])
-        return expression_batch, snv_batch, batch_labels_batch
-
-    return _collate
-
-
-@torch.no_grad()
-def mean_attention_per_snv(
-    model: nn.Module,
-    rna_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
-    snv_matrix: Union[torch.Tensor, np.ndarray, sparse.spmatrix],
-    batch_size: int = 256,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
-    device: Optional[torch.device] = None,
-) -> np.ndarray:
-    """
-    Compute the mean independent sigmoid gate per SNV across cells.
-    Memory Optimized: Moves data to GPU batch-by-batch to avoid OOM.
-    """
-    if device is None:
-        device = next(model.parameters()).device
-
-    model.eval()
-
-    if not hasattr(model, "attn_mlp"):
-        projected = model.snv_proj(model.snv_embedding.weight.to(device))
-        flip_norms = (2.0 * torch.linalg.vector_norm(projected, ord=2, dim=1)).cpu().numpy()
-        if sparse.issparse(snv_matrix):
-            observed = np.asarray((snv_matrix != 0).sum(axis=0)).ravel() > 0
-        elif isinstance(snv_matrix, torch.Tensor):
-            observed = (snv_matrix != 0).any(dim=0).cpu().numpy()
-        else:
-            observed = np.asarray(snv_matrix != 0).any(axis=0).ravel()
-        return np.where(observed, flip_norms, 0.0).astype(np.float32, copy=False)
-
-    num_snvs = snv_matrix.shape[1]
-    # Small accumulators stay on GPU.
-    sum_attention = torch.zeros(num_snvs, device=device)
-    count_attention = torch.zeros(num_snvs, device=device)
-
-    snv_embedding_matrix = model.snv_embedding.weight.to(device)  # [num_snvs, emb]
-
-    num_cells = rna_matrix.shape[0]
-    for batch_start, batch_end in chunk_iter(num_cells, batch_size):
-        expression_batch = _dense_batch_from_matrix(
-            rna_matrix, slice(batch_start, batch_end), torch.float32, device=device
-        )
-        snv_batch = _dense_batch_from_matrix(
-            snv_matrix, slice(batch_start, batch_end), torch.float32, device=device
-        )
-        # Encode.
-        latent_mean, _latent_log_var = model.encode(expression_batch)
-        latent_representation = latent_mean  # Use mean latent.
-
-        nonzero_pairs = (snv_batch != 0).nonzero(as_tuple=False)  # [p, 2]
-
-        if nonzero_pairs.numel() == 0:
-            continue
-
-        # Pair logits.
-        num_pairs = nonzero_pairs.shape[0]
-        logits = torch.empty(num_pairs, device=device)
-
-        # Chunk pairs.
-        for pair_start, pair_end in chunk_iter(num_pairs, pair_chunk):
-            cell_index_slice = nonzero_pairs[pair_start:pair_end, 0]  # Local cell idx.
-            snv_index_slice = nonzero_pairs[pair_start:pair_end, 1]  # Global SNV idx.
-
-            # Gather features.
-            z_gather = latent_representation[cell_index_slice]
-            e_gather = snv_embedding_matrix[snv_index_slice]
-
-            e_cond = model.condition_embedding(z_gather, e_gather)
-
-            attn_inp = torch.cat([z_gather, e_cond], dim=1)
-            # Forward logits.
-            logits[pair_start:pair_end] = model.attn_mlp(attn_inp).squeeze(-1)
-
-        # Each observed SNV is gated independently.
-        attention_weights = torch.sigmoid(logits)
-        # Accumulate global stats.
-        segment_snv_indices = nonzero_pairs[:, 1]  # Global SNV idx.
-        sum_attention.index_add_(0, segment_snv_indices, attention_weights)
-        count_attention.index_add_(0, segment_snv_indices, torch.ones_like(attention_weights))
-
-    # Mean attention.
-    mean_attention = (
-        (sum_attention / torch.clamp(count_attention, min=1.0))
-        .clamp(min=0.0)
-        .detach()
-        .cpu()
-        .numpy()
-    )
-    return mean_attention
-
-
-def rank_snvs_by_attention(
-    model: nn.Module,
-    rna_matrix: torch.Tensor,
-    snv_matrix: torch.Tensor,
-    adata_snv,
-    top_k: int = 2000,
-    batch_size: int = 256,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
-    device: Optional[torch.device] = None,
-) -> pd.DataFrame:
-    scores = mean_attention_per_snv(
-        model,
-        rna_matrix,
-        snv_matrix,
-        batch_size=batch_size,
-        pair_chunk=pair_chunk,
-        device=device,
-    )
-    order = np.argsort(scores)[::-1]
-    top_idx = order[:top_k]
-    top_attention_df = pd.DataFrame(
-        {
-            "SNV": np.array(adata_snv.var_names)[top_idx],
-            "Attention_Score": scores[top_idx],
-        }
-    )
-    return top_attention_df
-
-
-
-
 def _strip_distributed_prefix(state_dict: dict) -> dict:
     """Remove the ``module.`` prefix added by parallel wrappers such as DDP.
 
@@ -1220,13 +1062,9 @@ def score_by_celltype(
     celltype_key: str = None,
     groups: list = None,
     top_k_attention: int = 2000,
-    attn_batch: int = 128,
     device=None,
     cell_batch: int = 128,
-    gene_sample_cells: int = None,
     use_mean: bool = True,
-    eps: float = 1e-6,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
     batch_key: str = "batch",
     rank_snvs_fn: Optional[Callable[..., pd.DataFrame]] = None,
     batch_categories: Optional[List[str]] = None,
@@ -1239,7 +1077,7 @@ def score_by_celltype(
     ``(top_screening_dataframe, counterfactual_scores_dataframe)``.
     """
     if rank_snvs_fn is None:
-        rank_snvs_fn = rank_snvs_by_attention
+        raise ValueError("rank_snvs_fn must be provided.")
 
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
@@ -1247,7 +1085,7 @@ def score_by_celltype(
     shared = adata_rna.obs_names.intersection(adata_snv.obs_names)
     adata_rna = adata_rna[shared].copy()
     adata_snv = adata_snv[shared].copy()
-    ann_df = _prepare_annotation_dataframe(ann_df, adata_snv.var_names)
+    ann_df = _prepare_annotation_dataframe(ann_df)
     min_cell = 20
     assert celltype_key in adata_rna.obs.columns, f"{celltype_key} not in adata_rna.obs"
 
@@ -1292,7 +1130,7 @@ def score_by_celltype(
             X_tensor,
             G_tensor,
             B_tensor,
-            gene_names,
+            _gene_names,
             snv_names,
             adata_rna_ct,
             adata_snv_ct,
@@ -1307,12 +1145,9 @@ def score_by_celltype(
         if rank == 0:
             top_snv_df = rank_snvs_fn(
                 model,
-                X_tensor,
                 G_tensor,
                 adata_snv_ct,
                 top_k=adata_snv_ct.n_vars,
-                batch_size=attn_batch,
-                pair_chunk=pair_chunk,
                 device=device,
             )
             top_snv_df = top_snv_df[top_snv_df["SNV"].isin(valid_snv_names)]
@@ -1367,15 +1202,10 @@ def score_by_celltype(
             B_tensor,
             snv_indices=snv_local_idx.tolist(),  # Local SNV column indices.
             snv_names=top_snv_names,
-            gene_names=gene_names,
             ann_df=ann_df,
-            topk_genes=10,
             device=device,
             cell_batch=cell_batch,
-            gene_sample_cells=gene_sample_cells,
             use_mean=use_mean,
-            eps=eps,
-            pair_chunk=pair_chunk,
         )
         df_scores.insert(0, "celltype", group_name)
         if rank == 0:
@@ -2233,15 +2063,10 @@ def batch_score_all_snvs(
     batch_labels: torch.Tensor,
     snv_indices: list,
     snv_names: list,
-    gene_names: list,
     ann_df,
-    topk_genes: int = 10,
     device: str = None,
     cell_batch: int = 128,
-    gene_sample_cells: int = None,
     use_mean: bool = True,
-    eps: float = 1e-6,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
 ):
     """
     Distributed & memory-safe batch scoring.
@@ -2250,7 +2075,7 @@ def batch_score_all_snvs(
     3. Each rank scores its shard and then all_gather merges results.
     """
     # Prepare annotations.
-    ann_df = _prepare_annotation_dataframe(ann_df, snv_names)
+    ann_df = _prepare_annotation_dataframe(ann_df)
 
     # Detect distributed mode.
     if dist.is_available() and dist.is_initialized():
@@ -2286,16 +2111,14 @@ def batch_score_all_snvs(
     model.eval()
     model.to(device)
 
-    precomputed_latents = None
-    if hasattr(model, "decode_counterfactual_flip"):
-        precomputed_latents = _encode_latent_representation(
-            model,
-            expression_matrix,
-            device=device,
-            batch_size=max(256, cell_batch),
-        )
-        if sparse.issparse(snv_full_matrix):
-            snv_full_matrix = snv_full_matrix.tocsc()
+    precomputed_latents = _encode_latent_representation(
+        model,
+        expression_matrix,
+        device=device,
+        batch_size=max(256, cell_batch),
+    )
+    if sparse.issparse(snv_full_matrix):
+        snv_full_matrix = snv_full_matrix.tocsc()
 
     def agg1d(t: torch.Tensor):
         return (t.mean() if use_mean else t.median()).item()
@@ -2317,7 +2140,6 @@ def batch_score_all_snvs(
             snv_idx=snv_global_index,
             device=device,
             cell_batch=cell_batch,
-            pair_chunk=pair_chunk,
             precomputed_latents=precomputed_latents,
         )
 
@@ -2400,7 +2222,6 @@ def batch_score_snvs_by_cell(
     cell_ids: list,
     device: str = None,
     cell_batch: int = 128,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
 ):
     if dist.is_available() and dist.is_initialized():
         rank = dist.get_rank()
@@ -2435,16 +2256,14 @@ def batch_score_snvs_by_cell(
     model.eval()
     model.to(device)
 
-    precomputed_latents = None
-    if hasattr(model, "decode_counterfactual_flip"):
-        precomputed_latents = _encode_latent_representation(
-            model,
-            expression_matrix,
-            device=device,
-            batch_size=max(256, cell_batch),
-        )
-        if sparse.issparse(snv_full_matrix):
-            snv_full_matrix = snv_full_matrix.tocsc()
+    precomputed_latents = _encode_latent_representation(
+        model,
+        expression_matrix,
+        device=device,
+        batch_size=max(256, cell_batch),
+    )
+    if sparse.issparse(snv_full_matrix):
+        snv_full_matrix = snv_full_matrix.tocsc()
 
     total_snvs = len(snv_indices)
     shard_indices = []
@@ -2485,7 +2304,6 @@ def batch_score_snvs_by_cell(
             snv_idx=snv_global_index,
             device=device,
             cell_batch=cell_batch,
-            pair_chunk=pair_chunk,
             restrict_to_carriers=True,
             precomputed_latents=precomputed_latents,
         )
@@ -2577,7 +2395,6 @@ def score_snv_effects(
     snv_idx: int,
     device: str = "cuda",
     cell_batch: int = 128,
-    pair_chunk: int = DEFAULT_PAIR_CHUNK,
     eps: float = 1e-6,
     restrict_to_carriers: bool = True,
     precomputed_latents: Optional[torch.Tensor] = None,
@@ -2593,131 +2410,46 @@ def score_snv_effects(
     carriers = snv_col != 0
     batch_label_full = batch_labels.cpu().long()
 
-    if hasattr(model, "decode_counterfactual_flip"):
-        if restrict_to_carriers:
-            if not carriers.any():
-                return {}
-            cell_indices = np.flatnonzero(carriers)
-            allele_use = torch.from_numpy(snv_col[cell_indices])
-            batch_use = batch_label_full[cell_indices]
-            latents_use = precomputed_latents[cell_indices] if precomputed_latents is not None else None
-            rna_use = None if latents_use is not None else rna_matrix[cell_indices]
-        else:
-            allele_use = torch.from_numpy(snv_col)
-            batch_use = batch_label_full
-            latents_use = precomputed_latents
-            rna_use = None if latents_use is not None else rna_matrix
-
-        scores_out = {"cosine_dist": [], "euclidean_dist": []}
-        n_subset = len(allele_use)
-        for batch_start, batch_end in chunk_iter(n_subset, cell_batch):
-            allele_batch = allele_use[batch_start:batch_end].to(device)
-            covered = allele_batch != 0
-            if not covered.any():
-                zeros = torch.zeros(batch_end - batch_start, device=device)
-                scores_out["cosine_dist"].append(zeros.cpu())
-                scores_out["euclidean_dist"].append(zeros.cpu())
-                continue
-
-            if latents_use is not None:
-                latent_representation = latents_use[batch_start:batch_end].to(device).float()
-            else:
-                expression_batch = _dense_batch_from_matrix(
-                    rna_use, slice(batch_start, batch_end), torch.float32, device=device
-                )
-                latent_representation, _ = model.encode(expression_batch)
-
-            batch_labels_batch = batch_use[batch_start:batch_end].to(device).long()
-            mu_ref, mu_alt = model.decode_counterfactual_flip(
-                latent_representation,
-                allele_batch,
-                snv_idx,
-                batch_labels_batch,
-            )
-            chord_dist, rel_euclidean_dist = _counterfactual_expression_distances(
-                mu_ref, mu_alt, eps=eps
-            )
-            zeros = torch.zeros_like(chord_dist)
-            cos_sim_delta_cell = torch.where(covered, chord_dist, zeros)
-            euclidean_dist = torch.where(covered, rel_euclidean_dist, zeros)
-            scores_out["cosine_dist"].append(cos_sim_delta_cell.cpu())
-            scores_out["euclidean_dist"].append(euclidean_dist.cpu())
-        if not scores_out["euclidean_dist"]:
-            return {}
-        return {key: torch.cat(value, dim=0) for key, value in scores_out.items()}
-
     if restrict_to_carriers:
-        if carriers.sum() == 0:
+        if not carriers.any():
             return {}
-        rna_use = rna_matrix[carriers]
-        snv_use = snv_matrix[carriers]
-        batch_use = batch_label_full[carriers]
+        cell_indices = np.flatnonzero(carriers)
+        allele_use = torch.from_numpy(snv_col[cell_indices])
+        batch_use = batch_label_full[cell_indices]
+        latents_use = precomputed_latents[cell_indices] if precomputed_latents is not None else None
+        rna_use = None if latents_use is not None else rna_matrix[cell_indices]
     else:
-        rna_use = rna_matrix
-        snv_use = snv_matrix
+        allele_use = torch.from_numpy(snv_col)
         batch_use = batch_label_full
+        latents_use = precomputed_latents
+        rna_use = None if latents_use is not None else rna_matrix
+
     scores_out = {"cosine_dist": [], "euclidean_dist": []}
+    n_subset = len(allele_use)
+    for batch_start, batch_end in chunk_iter(n_subset, cell_batch):
+        allele_batch = allele_use[batch_start:batch_end].to(device)
+        covered = allele_batch != 0
+        if not covered.any():
+            zeros = torch.zeros(batch_end - batch_start, device=device)
+            scores_out["cosine_dist"].append(zeros.cpu())
+            scores_out["euclidean_dist"].append(zeros.cpu())
+            continue
 
-    # Filtered cell count.
-    N_subset = rna_use.shape[0]
-    # Batched scoring.
-    for batch_start, batch_end in chunk_iter(N_subset, cell_batch):
-        # Expression batch.
-        if sparse.issparse(rna_use):
-            expression_batch_slice = rna_use[batch_start:batch_end]
-            if sparse.issparse(expression_batch_slice):
-                expression_batch = torch.from_numpy(
-                    expression_batch_slice.toarray().astype(np.float32)
-                ).to(device)
-            else:
-                expression_batch = torch.from_numpy(
-                    expression_batch_slice.astype(np.float32)
-                ).to(device)
+        if latents_use is not None:
+            latent_representation = latents_use[batch_start:batch_end].to(device).float()
         else:
-            expression_batch = rna_use[batch_start:batch_end].to(device).float()
-
-        # SNV batch.
-        if sparse.issparse(snv_use):
-            snv_batch_slice = snv_use[batch_start:batch_end]
-            if sparse.issparse(snv_batch_slice):
-                snv_batch = torch.from_numpy(
-                    snv_batch_slice.toarray().astype(np.float32)
-                ).to(device).clone()
-            else:
-                snv_batch = torch.from_numpy(
-                    snv_batch_slice.astype(np.float32)
-                ).to(device).clone()
-        else:
-            snv_batch = snv_use[batch_start:batch_end].to(device).float().clone()  # Avoid in-place side effects.
+            expression_batch = _dense_batch_from_matrix(
+                rna_use, slice(batch_start, batch_end), torch.float32, device=device
+            )
+            latent_representation, _ = model.encode(expression_batch)
 
         batch_labels_batch = batch_use[batch_start:batch_end].to(device).long()
-
-        latent_mean, latent_log_var = model.encode(expression_batch)
-        latent_representation = latent_mean
-
-        # Baseline decode.
-        mu_ref, _ = model.decode_sparse(
+        mu_ref, mu_alt = model.decode_counterfactual_flip(
             latent_representation,
-            snv_batch,
+            allele_batch,
+            snv_idx,
             batch_labels_batch,
-            pair_chunk=pair_chunk,
         )
-
-        # Guard for empty mutation batch.
-        covered = snv_batch[:, snv_idx] != 0
-        if not covered.any():
-            delta = torch.zeros(expression_batch.shape[0], device=device)
-            scores_out["cosine_dist"].append(delta.cpu())
-            scores_out["euclidean_dist"].append(delta.cpu())
-            continue
-        snv_batch[:, snv_idx] *= -1.0
-        mu_alt, _ = model.decode_sparse(
-            latent_representation,
-            snv_batch,
-            batch_labels_batch,
-            pair_chunk=pair_chunk,
-        )
-
         chord_dist, rel_euclidean_dist = _counterfactual_expression_distances(
             mu_ref, mu_alt, eps=eps
         )
@@ -2728,8 +2460,7 @@ def score_snv_effects(
         scores_out["euclidean_dist"].append(euclidean_dist.cpu())
     if not scores_out["euclidean_dist"]:
         return {}
-    final_scores = {key: torch.cat(value, dim=0) for key, value in scores_out.items()}
-    return final_scores
+    return {key: torch.cat(value, dim=0) for key, value in scores_out.items()}
 
 
 @torch.no_grad()
@@ -2776,7 +2507,6 @@ def _encode_latent_representation(
     return torch.cat(latents, dim=0)
 
 __all__ = [
-    "DEFAULT_PAIR_CHUNK",
     "log",
     "log_model_parameter_summary",
     "set_seed",
@@ -2801,10 +2531,7 @@ __all__ = [
     "cluster_cells",
     "tensors_from_anndata",
     "LazyAnndataDataset",
-    "make_lazy_collate_fn",
     "align_adata_rna_with_genes",
-    "mean_attention_per_snv",
-    "rank_snvs_by_attention",
     "_strip_distributed_prefix",
     "score_by_celltype",
     "_align_celltypes_for_scores",
