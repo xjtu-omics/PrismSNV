@@ -106,6 +106,8 @@ DEFAULT_N_BASAL_CLUSTERS = 5
 MIN_BASAL_GROUP_CELLS = 20
 DEFAULT_VAL_FRACTION = 0.1
 DEFAULT_EARLY_STOP_PATIENCE = 25
+DEFAULT_EARLY_STOP_REL_TOL = 1e-5
+DEFAULT_EARLY_STOP_MIN_FRAC = 0.85
 
 
 def _save_snv_name_array(path: str, snv_names: Iterable[str], label: str) -> None:
@@ -671,16 +673,39 @@ def train_snv_perturbation_model(
     snv_l2_lambda: float = DEFAULT_SNV_L2_LAMBDA,
     n_basal_clusters: int = DEFAULT_N_BASAL_CLUSTERS,
     val_fraction: float = DEFAULT_VAL_FRACTION,
-    early_stop_patience: int = DEFAULT_EARLY_STOP_PATIENCE,
+    early_stop_patience: Optional[int] = DEFAULT_EARLY_STOP_PATIENCE,
     world_size: int = 1,
     rank: int = 0,
     use_distributed: bool = False,
+    early_stop_min_epoch: Optional[int] = None,
+    early_stop_rel_tol: float = DEFAULT_EARLY_STOP_REL_TOL,
 ) -> nn.Module:
-    """Train the basal-latent decoupled SNV model with per-SNV ridge and validation early stopping."""
+    """Train the basal-latent decoupled SNV model with per-SNV ridge and cosine-tail early stopping."""
     if device is None:
         device = get_device()
     if int(n_basal_clusters) < 1:
         raise ValueError(f"n_basal_clusters must be >= 1 (got {n_basal_clusters}).")
+    early_stop_patience_int = (
+        0 if early_stop_patience is None else int(early_stop_patience)
+    )
+    if early_stop_patience_int < 0:
+        raise ValueError(
+            f"early_stop_patience must be >= 0 or None (got {early_stop_patience})."
+        )
+    early_stop_rel_tol = float(early_stop_rel_tol)
+    if not np.isfinite(early_stop_rel_tol) or not (0.0 <= early_stop_rel_tol < 1.0):
+        raise ValueError(
+            f"early_stop_rel_tol must be finite and in [0, 1) (got {early_stop_rel_tol})."
+        )
+    if early_stop_min_epoch is None:
+        es_min_epoch = max(1, int(round(DEFAULT_EARLY_STOP_MIN_FRAC * num_epochs)))
+    else:
+        es_min_epoch = int(early_stop_min_epoch)
+        if es_min_epoch < 0:
+            raise ValueError(
+                f"early_stop_min_epoch must be >= 0 or None (got {early_stop_min_epoch})."
+            )
+    patience_enabled = early_stop_patience_int > 0
 
     target_model = model.module if isinstance(model, DistributedDataParallel) else model
     is_rank0 = (not use_distributed) or rank == 0
@@ -766,7 +791,8 @@ def train_snv_perturbation_model(
     if is_rank0:
         log(
             "[INFO] Basal-latent training: cells=%d (train=%d, val=%d), batch_size=%d, "
-            "lr=%.6g, snv_l2_lambda=%.6g, n_basal_clusters=%d, patience=%d.",
+            "lr=%.6g, snv_l2_lambda=%.6g, n_basal_clusters=%d, patience=%d, "
+            "es_min_epoch=%d, es_rel_tol=%.6g.",
             n_cells,
             len(train_idx),
             len(val_idx),
@@ -774,7 +800,9 @@ def train_snv_perturbation_model(
             lr,
             snv_l2_lambda,
             k_eff,
-            early_stop_patience,
+            early_stop_patience_int,
+            es_min_epoch,
+            early_stop_rel_tol,
         )
 
     has_val = val_idx.size > 0
@@ -798,11 +826,13 @@ def train_snv_perturbation_model(
         return float((sq_sum / count.clamp_min(1.0)).item())
 
     best_val = float("inf")
+    es_best_val = float("inf")
     best_state = {
         k: v.detach().cpu().clone() for k, v in target_model.state_dict().items()
     }
     best_epoch = 0
     bad_epochs = 0
+    stopped_early = False
 
     rng = np.random.default_rng(shuffle_seed)
     for epoch in range(1, num_epochs + 1):
@@ -851,25 +881,47 @@ def train_snv_perturbation_model(
 
         if has_val:
             val_mse = eval_val_mse()
-            improved = val_mse < best_val - 1e-4
-            if improved:
+            improved_ckpt = val_mse < best_val
+            if improved_ckpt:
                 best_val = val_mse
                 best_state = {
                     k: v.detach().cpu().clone()
                     for k, v in target_model.state_dict().items()
                 }
                 best_epoch = epoch
-                bad_epochs = 0
-            else:
-                bad_epochs += 1
 
-            if is_rank0 and (epoch == 1 or epoch % 5 == 0 or improved or bad_epochs >= early_stop_patience):
+            if patience_enabled:
+                if epoch < es_min_epoch:
+                    # Defer patience counting until the cosine low-LR tail.
+                    if val_mse < es_best_val:
+                        es_best_val = val_mse
+                    bad_epochs = 0
+                else:
+                    improved_es = np.isfinite(val_mse) and (
+                        (not np.isfinite(es_best_val))
+                        or (val_mse < es_best_val * (1.0 - early_stop_rel_tol))
+                    )
+                    if improved_es:
+                        es_best_val = val_mse
+                        bad_epochs = 0
+                    else:
+                        bad_epochs += 1
+
+            should_stop = patience_enabled and bad_epochs >= early_stop_patience_int
+            if is_rank0 and (
+                epoch == 1
+                or epoch == num_epochs
+                or epoch % 5 == 0
+                or improved_ckpt
+                or should_stop
+            ):
                 log(
                     f"Epoch {epoch:03d} | Loss: {avg_loss:.4f} | TrainMSE: {avg_mse:.4f} | "
                     f"Reg: {avg_reg:.4f} | ValMSE: {val_mse:.4f} (best {best_val:.4f}@{best_epoch}) | "
                     f"||ΔZ||: {avg_delta:.4f}"
                 )
-            if bad_epochs >= early_stop_patience:
+            if should_stop:
+                stopped_early = True
                 if is_rank0:
                     log(
                         f"[INFO] Early stopping at epoch {epoch}; restoring best validation checkpoint from epoch {best_epoch} (ValMSE={best_val:.4f})."
@@ -886,6 +938,10 @@ def train_snv_perturbation_model(
                     f"Reg: {avg_reg:.4f} | ||ΔZ||: {avg_delta:.4f}"
                 )
 
+    if has_val and not stopped_early and is_rank0:
+        log(
+            f"[INFO] Completed {num_epochs} epochs; restoring best validation checkpoint from epoch {best_epoch} (ValMSE={best_val:.4f})."
+        )
     target_model.load_state_dict(best_state, strict=True)
     target_model.eval()
     return model
