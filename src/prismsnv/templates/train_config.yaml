@@ -36,7 +36,7 @@ pre_train:
     grad_clip: 5.0
     # Training device ("cuda" or "cpu").
     device: cuda
-    # If true, train on highly variable genes only.
+    # If true, keep only genes flagged as highly variable (gene space is always the HVG union).
     hvg_only: false
     # obs field name for batch labels.
     batch_key: batch
@@ -44,6 +44,8 @@ pre_train:
     batch_emb_dim: 16
     # Adversarial loss weight for reducing batch effects.
     lambda_adv: 1.0
+    # Epochs to linearly ramp the adversarial weight from 0 to lambda_adv.
+    lambda_adv_warmup_epochs: 10
     # Hidden dimension of the adversarial discriminator.
     disc_hidden_dim: 128
 
@@ -59,7 +61,7 @@ snv_eff:
   n_top: 50
   # Batch size for SNV effect training.
   batch_size_train: 256
-  # Maximum training epochs for the SNV effect model (validation early stopping enabled).
+  # Maximum training epochs; early stopping only applies in the last 15% of epochs.
   num_epochs: 100
   # Latent dimension shared with the RNA backbone.
   latent_dim: 128
