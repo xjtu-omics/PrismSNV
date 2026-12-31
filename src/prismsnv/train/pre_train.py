@@ -16,7 +16,7 @@ try:
 except ImportError:
     from utility import align_and_preprocess_adata, log, remove_high_mt, set_seed, tensor_from_anndata_X, warmup_cosine_lr  # type: ignore
 
-BETA_MAX = 1.0
+BETA_MAX = 3.0
 
 
 def _coerce_str_to_number(name, value, cast):
