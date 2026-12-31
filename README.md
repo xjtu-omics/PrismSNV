@@ -145,16 +145,16 @@ settings:
 
 samples:
   sample1:
-    bam: sample1.bam                # Input BAM file
-    vcf: ./snv_call_out/sample1.vcf # Filtered VCF from bam2vcf
-    cb: sample1_barcodes.txt        # Single-column cell barcode whitelist
+    bam: sample1.bam                                                   # Input BAM file
+    vcf: ./snv_call_out/sample1.f1804q20.no_rna_editing.vcf             # Filtered VCF from bam2vcf (RNA-editing sites removed)
+    cb: sample1_barcodes.txt                                           # Single-column cell barcode whitelist (no header)
   sample2:
     bam: sample2.bam
-    vcf: ./snv_call_out/sample2.vcf
+    vcf: ./snv_call_out/sample2.f1804q20.no_rna_editing.vcf
     cb: sample2_barcodes.txt
 ```
 
-> 💡 **Data flow**: `snv2barcode` generates per-sample AnnData matrices and a merged matrix `all_samples_merged_barcode_snv_matrix.h5ad` in `output_dir`. In `train_config.yaml`, set `snv_eff.adata_snv` to this merged `.h5ad` file for steps 3 and 4.
+> 💡 **Data flow**: `snv2barcode` generates per-sample AnnData matrices and a merged matrix `all_samples_merged_barcode_snv_matrix.h5ad` in `output_dir`. Before step 3 (`pre_train`), set top-level `result_folder` and `pre_train.align.pretrain_adata` / `pre_train.align.finetune_adata` in `train_config.yaml` to your RNA expression `.h5ad` files. For step 4 (`snv_effect`), set `snv_eff.adata_snv` to this merged `.h5ad` file.
 
 Inspect any subcommand without processing data:
 
