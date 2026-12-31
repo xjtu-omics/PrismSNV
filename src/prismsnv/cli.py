@@ -292,7 +292,6 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     if not argv:
         _print_banner()
         parser.print_help()
-        print("\nPlease specify a command.")
         return
     if argv[0] in {"-h", "--help"}:
         _print_banner()
