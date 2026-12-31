@@ -3,7 +3,6 @@ import os
 import shutil
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -17,6 +16,16 @@ BANNER = (
 )
 
 COMMANDS = ("bam2vcf", "snv2barcode", "pre_train", "snv_effect", "get_template")
+
+# One-line summaries shown by the top-level help; details live in each
+# subcommand's own --help output.
+COMMAND_SUMMARY = {
+    "bam2vcf": "Call filtered SNVs from BAM files (samtools + VarScan).",
+    "snv2barcode": "Build barcode-by-SNV AnnData matrices from BAM/VCF/barcode inputs.",
+    "pre_train": "Align RNA inputs and train the RNA-only backbone.",
+    "snv_effect": "Train or evaluate the SNV perturbation model.",
+    "get_template": "Write a train_config.yaml template.",
+}
 
 
 def _print_banner() -> None:
@@ -261,63 +270,25 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
         argv = sys.argv[1:]
     argv = list(argv)
 
+    epilog = "\n".join(
+        ["", "Subcommands:"]
+        + [f"  {name:<13}{COMMAND_SUMMARY[name]}" for name in COMMANDS]
+        + ["", "Use 'prismsnv <subcommand> --help' for subcommand-specific options."]
+    )
     parser = argparse.ArgumentParser(
         prog="prismsnv",
+        usage="%(prog)s [-h] <subcommand>",
         description="PrismSNV command line tools",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=textwrap.dedent(
-            """
-            Subcommands:
-              bam2vcf
-                Runs the Bash SNV-calling pipeline; requires bash, samtools,
-                java, bedtools, and awk.
-                Example:
-                  prismsnv bam2vcf --outer-jobs 6 --inner-threads 4 \\
-                    --reference genome.fa \\
-                    --rna-edit-bed RNA_edit.bed --out-dir ./snv_call_out \\
-                    --bam-files sample1.bam sample2.bam
-
-              snv2barcode
-                Builds per-sample and merged barcode x SNV AnnData matrices
-                from BAM/VCF/barcode inputs defined in a YAML config.
-                Example:
-                  prismsnv snv2barcode <snv2barcode_config.yaml>
-
-              pre_train
-                Aligns RNA AnnData inputs, trains the RNA backbone, and writes
-                finetune_aligned.h5ad plus the backbone checkpoint.
-                Example:
-                  prismsnv pre_train -y <train_config.yaml>
-
-              snv_effect
-                Trains or evaluates the SNV perturbation model, then exports
-                latent-contribution rankings, perturbation score tables, and
-                downstream plots.
-                Example:
-                  prismsnv snv_effect --n_gpu 3 -y <train_config.yaml>
-
-              get_template
-                Writes a train_config.yaml template into the current directory
-                for the pre_train and snv_effect commands.
-                Example:
-                  prismsnv get_template --output train_config.yaml
-
-            Typical workflow:
-              0. prismsnv get_template
-              1. prismsnv bam2vcf ...
-              2. prismsnv snv2barcode <snv2barcode_config.yaml>
-              3. prismsnv pre_train -y <train_config.yaml>
-              4. prismsnv snv_effect --n_gpu 3 -y <train_config.yaml>
-
-            Use 'prismsnv <subcommand> --help' for subcommand-specific options.
-            """
-        ),
+        epilog=epilog,
     )
     parser.add_argument(
         "command",
         choices=COMMANDS,
-        help="Pipeline stage to run.",
+        metavar="<subcommand>",
+        help=argparse.SUPPRESS,
     )
+
     if not argv:
         _print_banner()
         parser.print_help()
@@ -332,7 +303,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     command_args = argv[1:]
     if command not in COMMANDS:
         parser.error(
-            f"argument command: invalid choice: {command!r} "
+            f"argument <subcommand>: invalid choice: {command!r} "
             f"(choose from {', '.join(repr(item) for item in COMMANDS)})"
         )
     if any(arg in {"-h", "--help"} for arg in command_args):
